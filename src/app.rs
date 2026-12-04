@@ -39,6 +39,28 @@ struct Editor {
     cursor_at_start: bool,
 }
 
+struct SearchPrompt {
+    buf: String,
+    forward: bool,
+    /// Where the cursor was when `/` was pressed; Esc goes back here.
+    origin: (Cell, Cell),
+    /// The query incremental search last jumped for.
+    applied: String,
+    fresh: bool,
+}
+
+/// Does `cell` contain `query`? Case-insensitive unless the query has a
+/// capital letter (Vim's smartcase). `query_lower` is `query` lowercased.
+fn cell_matches(cell: &str, query: &str, query_lower: &str) -> bool {
+    if query.is_empty() {
+        false
+    } else if query.chars().any(char::is_uppercase) {
+        cell.contains(query)
+    } else {
+        cell.to_lowercase().contains(query_lower)
+    }
+}
+
 /// What Vim's `y`/`d`/`x` put in the register, for `p` to paste back.
 enum Register {
     Cell(String),
@@ -89,6 +111,14 @@ pub struct App {
     register: Option<Register>,
     /// Text a Vim command wants on the system clipboard (needs the egui context).
     clipboard_out: Option<String>,
+    /// Cells just yanked, flashed briefly: (top, left, bottom, right, start time).
+    yank_flash: Option<(usize, usize, usize, usize, f64)>,
+    /// The `/` or `?` command line, while it's open.
+    search: Option<SearchPrompt>,
+    /// Last confirmed search, for `n` / `N`.
+    last_search: Option<(String, bool)>,
+    /// Highlight matches of the last search (cleared with Esc, like `:noh`).
+    hl_search: bool,
     pending: Option<Pending>,
     allow_close: bool,
     last_title: String,
@@ -139,6 +169,10 @@ impl App {
             vim_count: 0,
             register: None,
             clipboard_out: None,
+            yank_flash: None,
+            search: None,
+            last_search: None,
+            hl_search: false,
             pending: None,
             allow_close: false,
             last_title: String::new(),
@@ -350,9 +384,31 @@ impl App {
                 if self.is_multi() {
                     self.clear_range();
                 } else {
-                    let old = self.sheet.get(self.sel.0, self.sel.1).to_owned();
+                    let (r, c) = self.sel;
+                    let old = self.sheet.get(r, c).to_owned();
                     self.register = Some(Register::Cell(old));
-                    self.set_cell(self.sel.0, self.sel.1, String::new());
+                    self.yank_flash = Some((r, c, r, c, f64::NAN));
+                    self.set_cell(r, c, String::new());
+                }
+            }
+            (None, '/' | '?') => {
+                self.search = Some(SearchPrompt {
+                    buf: String::new(),
+                    forward: ch == '/',
+                    origin: (self.sel, self.anchor),
+                    applied: String::new(),
+                    fresh: true,
+                });
+            }
+            (None, 'n' | 'N') => {
+                if let Some((query, forward)) = self.last_search.clone() {
+                    let forward = forward == (ch == 'n');
+                    self.hl_search = true;
+                    for _ in 0..n {
+                        if !self.jump_to_match(&query, forward, self.sel, true) {
+                            break;
+                        }
+                    }
                 }
             }
             (None, 'p') => self.vim_put(true),
@@ -363,6 +419,105 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Find the next cell matching `query`, reading the sheet row by row
+    /// (header included) and wrapping around. Returns the cell and whether
+    /// it wrapped past the end (or start, going backwards).
+    fn find_match(&self, query: &str, forward: bool, from: Cell) -> Option<(Cell, bool)> {
+        let cols = self.sheet.cols();
+        let total = self.sheet.rows() * cols;
+        let lower = query.to_lowercase();
+        let start = from.0 * cols + from.1;
+        for k in 1..=total {
+            let idx = if forward {
+                (start + k) % total
+            } else {
+                (start + total - k) % total
+            };
+            let (r, c) = (idx / cols, idx % cols);
+            if cell_matches(self.sheet.get(r, c), query, &lower) {
+                let wrapped = if forward { idx <= start } else { idx >= start };
+                return Some(((r, c), wrapped));
+            }
+        }
+        None
+    }
+
+    /// Move to the next match. With `report`, says when the search wrapped
+    /// or found nothing, like Vim's messages. Returns whether it moved.
+    fn jump_to_match(&mut self, query: &str, forward: bool, from: Cell, report: bool) -> bool {
+        match self.find_match(query, forward, from) {
+            Some((cell, wrapped)) => {
+                self.select(cell);
+                if report && wrapped {
+                    let msg = if forward {
+                        "search hit BOTTOM, continuing at TOP"
+                    } else {
+                        "search hit TOP, continuing at BOTTOM"
+                    };
+                    self.flash(msg.into(), false);
+                }
+                true
+            }
+            None => {
+                if report {
+                    self.flash(format!("Pattern not found: {query}"), false);
+                }
+                false
+            }
+        }
+    }
+
+    /// Keys while the `/` command line is open. Typed text goes to its text box.
+    fn handle_search_keys(&mut self, ctx: &egui::Context) {
+        let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+        if key(Key::Escape) {
+            self.cancel_search();
+        } else if key(Key::Enter) {
+            self.confirm_search();
+        }
+    }
+
+    /// Esc on the command line: back to where the search started.
+    fn cancel_search(&mut self) {
+        if let Some(s) = self.search.take() {
+            (self.sel, self.anchor) = s.origin;
+            self.scroll_to_sel = true;
+        }
+    }
+
+    /// Enter on the command line: jump to the match and remember the search.
+    fn confirm_search(&mut self) {
+        let Some(s) = self.search.take() else { return };
+        // Like Vim: an empty search repeats the last one.
+        let query = if s.buf.is_empty() {
+            match &self.last_search {
+                Some((q, _)) => q.clone(),
+                None => return,
+            }
+        } else {
+            s.buf
+        };
+        self.last_search = Some((query.clone(), s.forward));
+        self.hl_search = true;
+        (self.sel, self.anchor) = s.origin;
+        self.jump_to_match(&query, s.forward, s.origin.0, true);
+    }
+
+    /// Incremental search: as the query changes, jump to the first match from
+    /// where the search started (or back to the start if nothing matches).
+    fn update_incsearch(&mut self) {
+        let Some(s) = &mut self.search else { return };
+        if s.buf == s.applied {
+            return;
+        }
+        s.applied = s.buf.clone();
+        let (query, forward, origin) = (s.buf.clone(), s.forward, s.origin);
+        if !self.jump_to_match(&query, forward, origin.0, false) {
+            (self.sel, self.anchor) = origin;
+            self.scroll_to_sel = true;
         }
     }
 
@@ -378,6 +533,10 @@ impl App {
             .join("\n");
         self.clipboard_out = Some(tsv);
         let count = rows.len();
+        if count > 0 {
+            let last_col = self.sheet.cols() - 1;
+            self.yank_flash = Some((r0, 0, r1 - 1, last_col, f64::NAN));
+        }
         self.register = Some(Register::Rows(rows));
         self.flash(
             format!("Yanked {count} row{}", if count == 1 { "" } else { "s" }),
@@ -670,6 +829,11 @@ impl App {
             self.guarded(Pending::New);
         }
 
+        if self.search.is_some() {
+            self.handle_search_keys(ctx);
+            return;
+        }
+
         if self.editing.is_some() {
             // These must be taken before the TextEdit sees them.
             let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
@@ -727,6 +891,13 @@ impl App {
                 }
                 continue;
             }
+            if let Some(s) = &mut self.search {
+                match &ev {
+                    egui::Event::Text(t) => s.buf.push_str(t),
+                    _ => leftover.push(ev),
+                }
+                continue;
+            }
             match &ev {
                 egui::Event::Key {
                     key,
@@ -754,6 +925,7 @@ impl App {
                             self.anchor = self.sel;
                             self.vim_pending = None;
                             self.vim_count = 0;
+                            self.hl_search = false; // like :noh
                         }
                         // Vim-style half-page scrolling and redo.
                         Key::D if modifiers.ctrl => self.move_sel(page_rows / 2, 0, false),
@@ -767,10 +939,14 @@ impl App {
                 // Normal mode: letters are Vim commands, not cell input.
                 egui::Event::Text(t) => {
                     for ch in t.chars() {
-                        match &mut self.editing {
+                        if let Some(ed) = &mut self.editing {
                             // `i` opened the editor: the rest is typed text.
-                            Some(ed) => ed.buf.push(ch),
-                            None => self.vim_command(ch),
+                            ed.buf.push(ch);
+                        } else if let Some(s) = &mut self.search {
+                            // `/` opened the command line: the rest is the query.
+                            s.buf.push(ch);
+                        } else {
+                            self.vim_command(ch);
                         }
                     }
                 }
@@ -897,7 +1073,9 @@ impl App {
         let h = ui.available_height();
         ui.horizontal_centered(|ui| {
             // Lualine-style mode block.
-            let (mode, bg) = if self.editing.is_some() {
+            let (mode, bg) = if self.search.is_some() {
+                ("SEARCH", t::YELLOW)
+            } else if self.editing.is_some() {
                 ("INSERT", t::GREEN)
             } else {
                 ("NORMAL", t::BLUE)
@@ -919,6 +1097,42 @@ impl App {
             }
             if !showcmd.is_empty() {
                 ui.label(egui::RichText::new(showcmd).monospace().color(t::YELLOW));
+                ui.separator();
+            }
+
+            // The `/` / `?` command line.
+            if let Some(s) = &mut self.search {
+                let prompt = if s.forward { "/" } else { "?" };
+                ui.label(egui::RichText::new(prompt).monospace().color(t::YELLOW));
+                let id = Id::unique("search-prompt");
+                if s.fresh {
+                    let mut state =
+                        egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                    let end = egui::text::CCursor::new(s.buf.chars().count());
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    state.store(ui.ctx(), id);
+                }
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut s.buf)
+                        .id(id)
+                        .font(FontId::monospace(FONT_SIZE))
+                        .text_color(t::TEXT)
+                        .frame(egui::Frame::NONE)
+                        .return_key(None)
+                        .desired_width(260.0),
+                );
+                let lost = !s.fresh && r.lost_focus();
+                if s.fresh {
+                    r.request_focus();
+                    s.fresh = false;
+                }
+                self.update_incsearch();
+                if lost {
+                    // Clicked elsewhere: close the command line, stay put.
+                    self.search = None;
+                }
                 ui.separator();
             }
             let cell_ref = |(r, c): Cell| {
@@ -992,7 +1206,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(4.0);
                 const HINT: &str =
-                    "i insert · Esc normal · hjkl move · u undo · right-click for more";
+                    "i insert · Esc normal · hjkl move · / search · u undo · right-click for more";
                 // Only show the hint if it fits next to everything else.
                 let width = ui.fonts_mut(|f| {
                     f.layout_no_wrap(HINT.into(), FontId::proportional(FONT_SIZE), t::DIM)
@@ -1011,6 +1225,40 @@ impl App {
         let cols = self.sheet.cols();
         let font = FontId::proportional(FONT_SIZE);
         let line = Stroke::new(1.0, t::GRIDLINE);
+
+        // Search highlight: the live query while typing, else the last search.
+        let hl_query = match (&self.search, &self.last_search) {
+            (Some(s), _) => Some(s.buf.clone()),
+            (None, Some((q, _))) if self.hl_search => Some(q.clone()),
+            _ => None,
+        }
+        .filter(|q| !q.is_empty());
+        let hl_lower = hl_query
+            .as_deref()
+            .map(str::to_lowercase)
+            .unwrap_or_default();
+        let is_match = |text: &str| {
+            hl_query
+                .as_deref()
+                .is_some_and(|q| cell_matches(text, q, &hl_lower))
+        };
+
+        // Highlight on yank: fade out over a moment.
+        const YANK_SECS: f64 = 0.35;
+        let now = ui.input(|i| i.time);
+        let mut yank = None;
+        if let Some((r0, c0, r1, c1, start)) = &mut self.yank_flash {
+            if start.is_nan() {
+                *start = now;
+            }
+            let left = 1.0 - (now - *start) / YANK_SECS;
+            if left > 0.0 {
+                yank = Some((*r0, *c0, *r1, *c1, left as f32));
+                ui.ctx().request_repaint();
+            } else {
+                self.yank_flash = None;
+            }
+        }
 
         // Row-number gutter width grows with the number of digits.
         let digits = (rows.max(1) as f32).log10().floor() + 1.0;
@@ -1084,6 +1332,24 @@ impl App {
                 if let Some(br) = body_range {
                     painter.rect_filled(br, 0.0, t::RANGE_FILL);
                 }
+                if hl_query.is_some() {
+                    for r in first_row..last_row {
+                        for c in first_col..last_col {
+                            if is_match(self.sheet.get(r, c)) {
+                                painter.rect_filled(cell_rect(r, c), 0.0, t::MATCH_FILL);
+                            }
+                        }
+                    }
+                }
+                if let Some((yr0, yc0, yr1, yc1, left)) = yank
+                    && yr1 >= 1
+                {
+                    let yr = Rect::from_min_max(
+                        pos2(col_x(yc0), row_y(yr0.max(1))),
+                        pos2(col_x(yc1 + 1), row_y(yr1) + ROW_H),
+                    );
+                    painter.rect_filled(yr, 0.0, t::YANK_FILL.gamma_multiply(left));
+                }
                 for r in first_row..last_row {
                     for c in first_col..last_col {
                         let text = self.sheet.get(r, c);
@@ -1144,6 +1410,14 @@ impl App {
                         painter.rect_filled(cr, 0.0, t::RANGE_FILL);
                     }
                     let text = self.sheet.get(0, c);
+                    if is_match(text) {
+                        painter.rect_filled(cr, 0.0, t::MATCH_FILL);
+                    }
+                    if let Some((0, yc0, _, yc1, left)) = yank
+                        && (yc0..=yc1).contains(&c)
+                    {
+                        painter.rect_filled(cr, 0.0, t::YANK_FILL.gamma_multiply(left));
+                    }
                     let (shown, color) = if text.is_empty() {
                         (col_name(c), t::DIM)
                     } else {
@@ -1556,8 +1830,9 @@ impl eframe::App for App {
         if self.pending.is_none() {
             let page_rows = (ctx.content_rect().height() / ROW_H) as isize - 3;
             self.handle_keys(&ctx, page_rows.max(1));
-            // Nothing but the cell editor should ever hold keyboard focus.
+            // Nothing but the cell editor / search line should ever hold keyboard focus.
             if self.editing.is_none()
+                && self.search.is_none()
                 && let Some(id) = ctx.memory(|m| m.focused())
             {
                 ctx.memory_mut(|m| m.surrender_focus(id));
@@ -1710,6 +1985,80 @@ mod vim_tests {
         a.editing = None;
         keys(&mut a, "A");
         assert!(!a.editing.as_ref().unwrap().cursor_at_start);
+    }
+
+    /// Header "h","x"; column A "1".."5"; plus some text in column B.
+    fn search_app() -> App {
+        let mut a = app();
+        a.sheet.set(2, 1, "Dogs".into());
+        a.sheet.set(4, 1, "hot dogs".into());
+        a
+    }
+
+    fn search(a: &mut App, prompt: char, query: &str) {
+        keys(a, &prompt.to_string());
+        a.search.as_mut().unwrap().buf = query.into();
+        a.update_incsearch();
+        a.confirm_search();
+    }
+
+    #[test]
+    fn slash_finds_forward_and_n_repeats() {
+        let mut a = search_app();
+        search(&mut a, '/', "dogs");
+        assert_eq!(a.sel, (2, 1)); // smartcase: lowercase matches "Dogs"
+        keys(&mut a, "n");
+        assert_eq!(a.sel, (4, 1));
+        keys(&mut a, "n"); // wraps to the top
+        assert_eq!(a.sel, (2, 1));
+        keys(&mut a, "N");
+        assert_eq!(a.sel, (4, 1));
+    }
+
+    #[test]
+    fn question_mark_searches_backwards() {
+        let mut a = search_app();
+        keys(&mut a, "G");
+        search(&mut a, '?', "dogs");
+        assert_eq!(a.sel, (4, 1));
+        keys(&mut a, "n"); // n keeps going backwards after ?
+        assert_eq!(a.sel, (2, 1));
+    }
+
+    #[test]
+    fn uppercase_query_is_case_sensitive() {
+        let mut a = search_app();
+        search(&mut a, '/', "Dogs");
+        assert_eq!(a.sel, (2, 1));
+        keys(&mut a, "n"); // "hot dogs" doesn't match "Dogs"
+        assert_eq!(a.sel, (2, 1));
+    }
+
+    #[test]
+    fn incsearch_moves_and_escape_returns() {
+        let mut a = search_app();
+        keys(&mut a, "/");
+        a.search.as_mut().unwrap().buf = "hot".into();
+        a.update_incsearch();
+        assert_eq!(a.sel, (4, 1));
+        a.cancel_search();
+        assert_eq!(a.sel, (1, 0));
+        assert!(a.last_search.is_none());
+    }
+
+    #[test]
+    fn not_found_stays_put() {
+        let mut a = search_app();
+        search(&mut a, '/', "zzz");
+        assert_eq!(a.sel, (1, 0));
+    }
+
+    #[test]
+    fn yank_sets_flash_over_rows() {
+        let mut a = app();
+        keys(&mut a, "2yy");
+        let (r0, c0, r1, c1, _) = a.yank_flash.unwrap();
+        assert_eq!((r0, c0, r1, c1), (1, 0, 2, 1));
     }
 
     #[test]
