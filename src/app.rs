@@ -8,6 +8,9 @@ use eframe::egui::{
 use crate::sheet::{Sheet, col_name, looks_numeric};
 use crate::theme as t;
 
+mod workbook;
+use workbook::{Doc, NamePrompt};
+
 const ROW_H: f32 = 28.0;
 const HEADER_H: f32 = 32.0;
 const PAD_X: f32 = 8.0;
@@ -90,10 +93,8 @@ enum Register {
 
 /// Something that would throw away unsaved changes, waiting for the user to confirm.
 enum Pending {
-    Open(PathBuf),
-    OpenDialog,
-    New,
     Quit,
+    CloseTab(usize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -148,10 +149,18 @@ pub struct App {
     pending: Option<Pending>,
     allow_close: bool,
     last_title: String,
+    /// Every open sheet. `tabs[active]` is a placeholder: the active sheet's
+    /// state lives in the fields above (see `workbook.rs`).
+    tabs: Vec<Doc>,
+    active: usize,
+    /// Folder opened as a workbook, where new sheets go.
+    folder: Option<PathBuf>,
+    /// The "new sheet" name prompt, while it's open.
+    naming: Option<NamePrompt>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
         t::apply(&cc.egui_ctx);
         crate::fonts::install(&cc.egui_ctx);
         cc.egui_ctx.all_styles_mut(|style| {
@@ -165,14 +174,9 @@ impl App {
         });
 
         let mut app = Self::blank();
-        if let Some(p) = path {
-            if p.exists() {
-                app.open(p);
-            } else {
-                // `vibe-sheet new.csv` starts a blank sheet that saves to new.csv.
-                app.path = Some(p);
-            }
-        }
+        // Files and/or folders; a folder opens every CSV in it as a tab.
+        // A path that doesn't exist yet starts a blank sheet that saves there.
+        app.open_args(paths);
         app
     }
 
@@ -205,36 +209,14 @@ impl App {
             pending: None,
             allow_close: false,
             last_title: String::new(),
+            tabs: vec![Doc::new(Sheet::new_blank(), None)],
+            active: 0,
+            folder: None,
+            naming: None,
         }
     }
 
     // ---------------------------------------------------------------- files
-
-    fn open(&mut self, path: PathBuf) {
-        match Sheet::load(&path) {
-            Ok(sheet) => {
-                self.sheet = sheet;
-                self.path = Some(path);
-                self.reset_view();
-            }
-            Err(e) => self.flash(format!("Couldn't open {}: {e}", path.display()), false),
-        }
-    }
-
-    fn new_sheet(&mut self) {
-        self.sheet = Sheet::new_blank();
-        self.path = None;
-        self.reset_view();
-    }
-
-    fn reset_view(&mut self) {
-        self.dirty = false;
-        self.undo.clear();
-        self.redo.clear();
-        self.editing = None;
-        self.select((1.min(self.sheet.rows() - 1), 0));
-        self.needs_autofit = true;
-    }
 
     fn save(&mut self, save_as: bool) -> bool {
         let path = match (&self.path, save_as) {
@@ -273,25 +255,11 @@ impl App {
             .pick_file()
     }
 
-    /// Run `action` now, or ask first if there are unsaved changes.
-    fn guarded(&mut self, action: Pending) {
-        if self.dirty {
-            self.pending = Some(action);
-        } else {
-            self.run_pending(action);
-        }
-    }
-
-    fn run_pending(&mut self, action: Pending) {
-        match action {
-            Pending::Open(p) => self.open(p),
-            Pending::OpenDialog => {
-                if let Some(p) = Self::pick_file() {
-                    self.open(p);
-                }
-            }
-            Pending::New => self.new_sheet(),
-            Pending::Quit => self.allow_close = true,
+    /// Ctrl+O: pick a file and open it as a tab.
+    fn open_dialog(&mut self) {
+        self.commit_edit();
+        if let Some(p) = Self::pick_file() {
+            self.open_path(p);
         }
     }
 
@@ -396,6 +364,12 @@ impl App {
                 return;
             }
             self.vim_count = 0;
+            if ch == 't' {
+                // Space t: new sheet (asks for its name).
+                self.vim_pending = None;
+                self.open_name_prompt();
+                return;
+            }
             if let Some(d) = ch.to_digit(10).filter(|&d| d >= 1) {
                 let col = (d as usize - 1).min(self.sheet.cols() - 1);
                 let ext = self.visual != Visual::Off;
@@ -464,6 +438,13 @@ impl App {
                 // gg: first line (the header), or line N with a count.
                 let target = if explicit_count > 0 { n as isize } else { 0 };
                 self.move_sel(target - r, 0, ext);
+            }
+            (Some('g'), 't') if explicit_count > 0 => self.switch_tab(n - 1), // 3gt: tab 3
+            (Some('g'), 't') => self.cycle_tab(true),
+            (Some('g'), 'T') => {
+                for _ in 0..n {
+                    self.cycle_tab(false);
+                }
             }
             (Some('d'), 'd') => self.vim_delete_rows(n),
             (Some('y'), 'y') => self.vim_yank_rows(n),
@@ -1092,12 +1073,10 @@ impl App {
             self.save(false);
         }
         if pressed(sc(cmd, Key::O)) {
-            self.commit_edit();
-            self.guarded(Pending::OpenDialog);
+            self.open_dialog();
         }
         if pressed(sc(cmd, Key::N)) {
-            self.commit_edit();
-            self.guarded(Pending::New);
+            self.new_untitled_tab();
         }
 
         if self.search.is_some() {
@@ -1185,6 +1164,10 @@ impl App {
                         Key::ArrowDown => self.move_sel(if jump { rows } else { 1 }, 0, ext),
                         Key::ArrowLeft => self.move_sel(0, if jump { -c } else { -1 }, ext),
                         Key::ArrowRight => self.move_sel(0, if jump { cols } else { 1 }, ext),
+                        // Ctrl+Tab / Ctrl+PageDown: next sheet (and Shift / PageUp: previous).
+                        Key::Tab if modifiers.ctrl => self.cycle_tab(!modifiers.shift),
+                        Key::PageDown if modifiers.ctrl => self.cycle_tab(true),
+                        Key::PageUp if modifiers.ctrl => self.cycle_tab(false),
                         Key::Tab if modifiers.shift => self.move_sel(0, -1, false),
                         Key::Tab => self.move_sel(0, 1, false),
                         Key::PageUp => self.move_sel(-page_rows, 0, ext),
@@ -1307,13 +1290,11 @@ impl App {
                 divider(ui, h);
             };
             let (_, c0, r1, c1) = self.range();
-            if clicked(ui, "New", "Ctrl+N", true) {
-                self.commit_edit();
-                self.guarded(Pending::New);
+            if clicked(ui, "New", "New untitled sheet (Ctrl+N)", true) {
+                self.new_untitled_tab();
             }
-            if clicked(ui, "Open…", "Ctrl+O", true) {
-                self.commit_edit();
-                self.guarded(Pending::OpenDialog);
+            if clicked(ui, "Open…", "Ctrl+O (adds a tab)", true) {
+                self.open_dialog();
             }
             if clicked(ui, "Save", "Ctrl+S  (Ctrl+Shift+S: save as)", true) {
                 self.commit_edit();
@@ -2043,15 +2024,26 @@ impl App {
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context) {
-        if self.pending.is_none() {
+        let Some(pending) = &self.pending else {
             return;
-        }
+        };
+        let question = match pending {
+            Pending::Quit => {
+                let n = (0..self.tab_count()).filter(|&i| self.tab_dirty(i)).count();
+                if n == 1 {
+                    "Save your changes before quitting?".to_owned()
+                } else {
+                    format!("Save changes to {n} sheets before quitting?")
+                }
+            }
+            Pending::CloseTab(i) => format!("Save changes to {}?", self.tab_label(*i)),
+        };
         let mut choice = None;
         egui::Modal::new(Id::unique("unsaved")).show(ctx, |ui| {
             ui.set_width(340.0);
             ui.heading("Unsaved changes");
             ui.add_space(4.0);
-            ui.label(format!("Save changes to {} first?", self.file_name()));
+            ui.label(question);
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui.button("Save").clicked() {
@@ -2065,17 +2057,20 @@ impl App {
                 }
             });
         });
-        match choice {
-            Some(0) if self.save(false) => {
-                let action = self.pending.take().unwrap();
-                self.run_pending(action);
+        let Some(choice) = choice else { return };
+        let pending = self.pending.take().unwrap();
+        match (choice, pending) {
+            (0, Pending::Quit) if self.save_all() => {
+                self.allow_close = true;
             }
-            Some(1) => {
-                self.dirty = false;
-                let action = self.pending.take().unwrap();
-                self.run_pending(action);
+            (1, Pending::Quit) => self.allow_close = true,
+            (0, Pending::CloseTab(i)) => {
+                self.switch_tab(i);
+                if self.save(false) {
+                    self.force_close_tab(i);
+                }
             }
-            Some(2) => self.pending = None,
+            (1, Pending::CloseTab(i)) => self.force_close_tab(i),
             _ => {}
         }
     }
@@ -2234,11 +2229,11 @@ impl eframe::App for App {
         });
         if let Some(p) = dropped {
             self.commit_edit();
-            self.guarded(Pending::Open(p));
+            self.open_path(p);
         }
 
         // Closing the window with unsaved changes asks first.
-        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close {
+        if ctx.input(|i| i.viewport().close_requested()) && self.any_dirty() && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.commit_edit();
             self.pending = Some(Pending::Quit);
@@ -2247,7 +2242,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        if self.pending.is_none() {
+        if self.pending.is_none() && self.naming.is_none() {
             let page_rows = (ctx.content_rect().height() / ROW_H) as isize - 3;
             self.handle_keys(&ctx, page_rows.max(1));
             self.sync_visual();
@@ -2264,6 +2259,10 @@ impl eframe::App for App {
             .exact_size(36.0)
             .frame(egui::Frame::new().fill(t::BAR_BG))
             .show(ui, |ui| self.toolbar(ui));
+        egui::Panel::top("tabs")
+            .exact_size(30.0)
+            .frame(egui::Frame::new().fill(t::BAR_BG))
+            .show(ui, |ui| self.tab_bar(ui));
         egui::Panel::bottom("status")
             .exact_size(28.0)
             .frame(
@@ -2281,6 +2280,7 @@ impl eframe::App for App {
         self.sync_visual();
 
         self.confirm_dialog(&ctx);
+        self.name_dialog(&ctx);
 
         let title = format!(
             "{}{} — vibe-sheet",
@@ -2302,6 +2302,30 @@ fn divider(ui: &mut egui::Ui, h: f32) {
         rect.y_range(),
         Stroke::new(1.0, t::BAR_LINE),
     );
+}
+
+#[cfg(test)]
+mod vim_tests_support {
+    use super::App;
+
+    /// Type keys in normal mode (or into an open editor / search line).
+    pub fn keys(app: &mut App, s: &str) {
+        for ch in s.chars() {
+            if let Some(ed) = &mut app.editing {
+                ed.buf.push(ch);
+            } else {
+                app.vim_command(ch);
+            }
+        }
+    }
+
+    /// A fresh, empty temp folder for a test.
+    pub fn tmp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vibe-sheet-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 }
 
 #[cfg(test)]

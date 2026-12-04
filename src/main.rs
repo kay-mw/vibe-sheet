@@ -8,7 +8,8 @@ mod theme;
 use std::path::PathBuf;
 
 fn main() -> eframe::Result {
-    let path = std::env::args_os().nth(1).map(PathBuf::from);
+    // Any number of CSV files and/or folders (a folder opens all its CSVs).
+    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -23,6 +24,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "vibe-sheet",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc, path)))),
+        Box::new(|cc| Ok(Box::new(app::App::new(cc, paths)))),
     )
 }
