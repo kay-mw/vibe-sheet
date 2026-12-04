@@ -658,3 +658,50 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod render_tests {
+    use super::super::vim_tests_support::tmp_dir;
+    use super::*;
+
+    /// Draw one frame of the real UI, headless.
+    fn frame(app: &mut App, ctx: &egui::Context, extra: impl FnOnce(&mut App)) {
+        let mut extra = Some(extra);
+        let mut f = eframe::Frame::_new_kittest();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // Things that happen mid-frame (e.g. from a toolbar click),
+            // before the grid is drawn.
+            if let Some(e) = extra.take() {
+                e(app);
+            }
+            app.grid(ui);
+        });
+        out.textures_delta.clear(); // no GPU here to upload them to
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            eframe::App::ui(app, ui, &mut f);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn new_and_switched_tabs_draw_without_crashing() {
+        let dir = tmp_dir("render");
+        std::fs::write(dir.join("a.csv"), "A,B,C\n1,2,3\n").unwrap();
+        std::fs::write(dir.join("b.csv"), "X,Y,Z,W\n1,2,3,4\n").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::blank();
+        app.open_args(vec![dir.clone()]);
+        frame(&mut app, &ctx, |_| {});
+        // Ctrl+N / New button: a fresh tab drawn in the same frame.
+        frame(&mut app, &ctx, |a| a.new_untitled_tab());
+        // Clicking a tab that has never been shown yet.
+        frame(&mut app, &ctx, |a| a.switch_tab(1));
+        assert_eq!(app.widths.len(), app.sheet.cols());
+        // Closing tabs down to the last one.
+        frame(&mut app, &ctx, |a| a.force_close_tab(0));
+        frame(&mut app, &ctx, |a| a.force_close_tab(0));
+        frame(&mut app, &ctx, |a| a.force_close_tab(0));
+        assert_eq!(app.tab_count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

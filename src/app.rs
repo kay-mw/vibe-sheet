@@ -228,9 +228,13 @@ impl App {
                 if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
                     dialog = dialog.set_directory(dir);
                 }
+                let started = std::time::Instant::now();
                 match dialog.save_file() {
                     Some(p) => p,
-                    None => return false,
+                    None => {
+                        self.check_dialog_opened(started);
+                        return false;
+                    }
                 }
             }
         };
@@ -258,8 +262,24 @@ impl App {
     /// Ctrl+O: pick a file and open it as a tab.
     fn open_dialog(&mut self) {
         self.commit_edit();
-        if let Some(p) = Self::pick_file() {
-            self.open_path(p);
+        let started = std::time::Instant::now();
+        match Self::pick_file() {
+            Some(p) => self.open_path(p),
+            None => self.check_dialog_opened(started),
+        }
+    }
+
+    /// A file dialog that "cancels" within a blink never actually appeared:
+    /// the desktop has no file chooser (xdg-desktop-portal FileChooser).
+    /// Say so instead of silently doing nothing.
+    fn check_dialog_opened(&mut self, started: std::time::Instant) {
+        if started.elapsed() < std::time::Duration::from_millis(250) {
+            self.flash(
+                "No file dialog available (desktop portal has no file chooser). \
+                 Open files from the command line, or use Space t for a new sheet"
+                    .into(),
+                false,
+            );
         }
     }
 
@@ -1491,6 +1511,11 @@ impl App {
     }
 
     fn grid(&mut self, ui: &mut egui::Ui) {
+        // Size columns for a sheet that hasn't been shown yet (a new or just
+        // switched-to tab can appear mid-frame, e.g. from a toolbar click).
+        if self.needs_autofit || self.widths.len() != self.sheet.cols() {
+            self.autofit(&ui.ctx().clone());
+        }
         let rows = self.sheet.rows();
         let cols = self.sheet.cols();
         let font = FontId::proportional(FONT_SIZE);
@@ -2214,10 +2239,6 @@ fn paint_cell_text(
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-
-        if self.needs_autofit {
-            self.autofit(&ctx);
-        }
 
         // Drag a CSV onto the window to open it.
         let dropped = ctx.input(|i| {
