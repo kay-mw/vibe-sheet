@@ -74,6 +74,8 @@ pub struct App {
     redo: Vec<Op>,
     scroll_to_sel: bool,
     flash: Option<(String, f64, bool)>,
+    /// Vim: a `g` was pressed and we are waiting for the second `g` of `gg`.
+    pending_g: bool,
     pending: Option<Pending>,
     allow_close: bool,
     last_title: String,
@@ -107,6 +109,7 @@ impl App {
             redo: Vec::new(),
             scroll_to_sel: false,
             flash: None,
+            pending_g: false,
             pending: None,
             allow_close: false,
             last_title: String::new(),
@@ -263,6 +266,28 @@ impl App {
             self.anchor = self.sel;
         }
         self.scroll_to_sel = true;
+    }
+
+    /// A Vim normal-mode keystroke. Unknown keys do nothing, so stray typing
+    /// never edits a cell.
+    fn vim_command(&mut self, ch: char) {
+        let after_g = std::mem::take(&mut self.pending_g);
+        let (rows, cols) = (self.sheet.rows() as isize, self.sheet.cols() as isize);
+        let (r, c) = (self.sel.0 as isize, self.sel.1 as isize);
+        match ch {
+            'h' => self.move_sel(0, -1, false),
+            'j' => self.move_sel(1, 0, false),
+            'k' => self.move_sel(-1, 0, false),
+            'l' => self.move_sel(0, 1, false),
+            'g' if after_g => self.move_sel(-r, 0, false), // gg: first line (the header)
+            'g' => self.pending_g = true,
+            'G' => self.move_sel(rows, 0, false),
+            '0' | '^' => self.move_sel(0, -c, false),
+            '$' => self.move_sel(0, cols, false),
+            'i' => self.start_edit(None),
+            'u' => self.undo(),
+            _ => {}
+        }
     }
 
     fn range_as_tsv(&self) -> String {
@@ -512,7 +537,8 @@ impl App {
             let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
             let shift_key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, k));
             if key(Key::Escape) {
-                self.editing = None;
+                // Like Vim: Esc keeps what you typed and returns to normal mode.
+                self.commit_edit();
             } else if key(Key::Enter) {
                 self.commit_edit();
                 if self.sel.0 + 1 == self.sheet.rows() {
@@ -587,13 +613,25 @@ impl App {
                         Key::Home => self.move_sel(0, -c, ext),
                         Key::End => self.move_sel(0, cols, ext),
                         Key::Escape => self.anchor = self.sel,
+                        // Vim-style half-page scrolling and redo.
+                        Key::D if modifiers.ctrl => self.move_sel(page_rows / 2, 0, false),
+                        Key::U if modifiers.ctrl => self.move_sel(-page_rows / 2, 0, false),
+                        Key::R if modifiers.ctrl => self.redo(),
                         Key::Enter | Key::F2 => self.start_edit(None),
                         Key::Delete | Key::Backspace => self.clear_range(),
                         _ => leftover.push(ev),
                     }
                 }
-                // Typing on a selected cell replaces its contents, like any spreadsheet.
-                egui::Event::Text(t) => self.start_edit(Some(t.clone())),
+                // Normal mode: letters are Vim commands, not cell input.
+                egui::Event::Text(t) => {
+                    for ch in t.chars() {
+                        match &mut self.editing {
+                            // `i` opened the editor: the rest is typed text.
+                            Some(ed) => ed.buf.push(ch),
+                            None => self.vim_command(ch),
+                        }
+                    }
+                }
                 egui::Event::Copy => ctx.copy_text(self.range_as_tsv()),
                 egui::Event::Cut => {
                     ctx.copy_text(self.range_as_tsv());
@@ -711,8 +749,21 @@ impl App {
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, t::BAR_LINE);
+        let h = ui.available_height();
         ui.horizontal_centered(|ui| {
-            ui.add_space(4.0);
+            // Lualine-style mode block.
+            let (mode, bg) = if self.editing.is_some() {
+                ("INSERT", t::GREEN)
+            } else {
+                ("NORMAL", t::BLUE)
+            };
+            let font = FontId::new(FONT_SIZE - 1.0, crate::fonts::bold());
+            let galley = ui.painter().layout_no_wrap(mode.into(), font, t::BLACK0);
+            let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x + 20.0, h), Sense::hover());
+            ui.painter().rect_filled(rect, 0.0, bg);
+            ui.painter()
+                .galley(rect.center() - galley.size() / 2.0, galley, t::BLACK0);
+            ui.add_space(6.0);
             let cell_ref = |(r, c): Cell| {
                 if r == 0 {
                     format!("{} header", col_name(c))
@@ -784,7 +835,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(4.0);
                 const HINT: &str =
-                    "Enter edit · Shift+arrows/drag select · Ctrl+Z undo · right-click for more";
+                    "i insert · Esc normal · hjkl move · u undo · right-click for more";
                 // Only show the hint if it fits next to everything else.
                 let width = ui.fonts_mut(|f| {
                     f.layout_no_wrap(HINT.into(), FontId::proportional(FONT_SIZE), t::DIM)
@@ -1360,7 +1411,10 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::new()
                     .fill(t::BAR_BG)
-                    .inner_margin(egui::Margin::symmetric(6, 0)),
+                    .inner_margin(egui::Margin {
+                        right: 6,
+                        ..Default::default()
+                    }),
             )
             .show(ui, |ui| self.status_bar(ui));
         egui::CentralPanel::default()
