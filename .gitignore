@@ -1,0 +1,18 @@
+*
+
+!.envrc/
+!.gitignore
+!flake.lock
+!flake.nix
+
+
+# Added by cargo
+
+/target
+
+!Cargo.toml
+!Cargo.lock
+!src/
+!src/**
+!assets/
+!assets/**

@@ -1,0 +1,1392 @@
+use std::path::PathBuf;
+
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, KeyboardShortcut,
+    Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
+};
+
+use crate::sheet::{Sheet, col_name, looks_numeric};
+use crate::theme as t;
+
+const ROW_H: f32 = 28.0;
+const HEADER_H: f32 = 32.0;
+const PAD_X: f32 = 8.0;
+const MIN_COL_W: f32 = 48.0;
+const FONT_SIZE: f32 = 14.0;
+
+type Cell = (usize, usize);
+
+/// An undoable change. Undoing one produces its inverse, which goes on the redo stack.
+enum Op {
+    Cell {
+        r: usize,
+        c: usize,
+        value: String,
+    },
+    Grid {
+        cells: Vec<Vec<String>>,
+        widths: Vec<f32>,
+        sel: Cell,
+        anchor: Cell,
+    },
+}
+
+struct Editor {
+    buf: String,
+    /// First frame: grab focus and put the cursor at the end.
+    fresh: bool,
+}
+
+/// Something that would throw away unsaved changes, waiting for the user to confirm.
+enum Pending {
+    Open(PathBuf),
+    OpenDialog,
+    New,
+    Quit,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    Cells,
+    Rows,
+}
+
+/// Where the pointer is over the grid.
+struct Hit {
+    r: usize,
+    c: usize,
+    gutter: bool,
+}
+
+pub struct App {
+    sheet: Sheet,
+    path: Option<PathBuf>,
+    dirty: bool,
+    widths: Vec<f32>,
+    needs_autofit: bool,
+    /// The cursor cell (row, col); row 0 is the header.
+    sel: Cell,
+    /// The other corner of the selected range. Equal to `sel` for a single cell.
+    anchor: Cell,
+    dragging: Option<Drag>,
+    editing: Option<Editor>,
+    undo: Vec<Op>,
+    redo: Vec<Op>,
+    scroll_to_sel: bool,
+    flash: Option<(String, f64, bool)>,
+    pending: Option<Pending>,
+    allow_close: bool,
+    last_title: String,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
+        t::apply(&cc.egui_ctx);
+        crate::fonts::install(&cc.egui_ctx);
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = vec2(6.0, 6.0);
+            style.spacing.button_padding = vec2(10.0, 4.0);
+            for (ts, font) in style.text_styles.iter_mut() {
+                if matches!(ts, egui::TextStyle::Body | egui::TextStyle::Button) {
+                    font.size = FONT_SIZE;
+                }
+            }
+        });
+
+        let mut app = Self {
+            sheet: Sheet::new_blank(),
+            path: None,
+            dirty: false,
+            widths: Vec::new(),
+            needs_autofit: true,
+            sel: (1, 0),
+            anchor: (1, 0),
+            dragging: None,
+            editing: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            scroll_to_sel: false,
+            flash: None,
+            pending: None,
+            allow_close: false,
+            last_title: String::new(),
+        };
+        if let Some(p) = path {
+            if p.exists() {
+                app.open(p);
+            } else {
+                // `vibe-sheet new.csv` starts a blank sheet that saves to new.csv.
+                app.path = Some(p);
+            }
+        }
+        app
+    }
+
+    // ---------------------------------------------------------------- files
+
+    fn open(&mut self, path: PathBuf) {
+        match Sheet::load(&path) {
+            Ok(sheet) => {
+                self.sheet = sheet;
+                self.path = Some(path);
+                self.reset_view();
+            }
+            Err(e) => self.flash(format!("Couldn't open {}: {e}", path.display()), false),
+        }
+    }
+
+    fn new_sheet(&mut self) {
+        self.sheet = Sheet::new_blank();
+        self.path = None;
+        self.reset_view();
+    }
+
+    fn reset_view(&mut self) {
+        self.dirty = false;
+        self.undo.clear();
+        self.redo.clear();
+        self.editing = None;
+        self.select((1.min(self.sheet.rows() - 1), 0));
+        self.needs_autofit = true;
+    }
+
+    fn save(&mut self, save_as: bool) -> bool {
+        let path = match (&self.path, save_as) {
+            (Some(p), false) => p.clone(),
+            _ => {
+                let mut dialog = rfd::FileDialog::new()
+                    .add_filter("CSV", &["csv", "tsv"])
+                    .set_file_name(self.file_name());
+                if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
+                    dialog = dialog.set_directory(dir);
+                }
+                match dialog.save_file() {
+                    Some(p) => p,
+                    None => return false,
+                }
+            }
+        };
+        match self.sheet.save(&path) {
+            Ok(()) => {
+                self.flash(format!("Saved {}", path.display()), true);
+                self.path = Some(path);
+                self.dirty = false;
+                true
+            }
+            Err(e) => {
+                self.flash(format!("Save failed: {e}"), false);
+                false
+            }
+        }
+    }
+
+    fn pick_file() -> Option<PathBuf> {
+        rfd::FileDialog::new()
+            .add_filter("CSV", &["csv", "tsv"])
+            .add_filter("All files", &["*"])
+            .pick_file()
+    }
+
+    /// Run `action` now, or ask first if there are unsaved changes.
+    fn guarded(&mut self, action: Pending) {
+        if self.dirty {
+            self.pending = Some(action);
+        } else {
+            self.run_pending(action);
+        }
+    }
+
+    fn run_pending(&mut self, action: Pending) {
+        match action {
+            Pending::Open(p) => self.open(p),
+            Pending::OpenDialog => {
+                if let Some(p) = Self::pick_file() {
+                    self.open(p);
+                }
+            }
+            Pending::New => self.new_sheet(),
+            Pending::Quit => self.allow_close = true,
+        }
+    }
+
+    fn file_name(&self) -> String {
+        self.path.as_ref().and_then(|p| p.file_name()).map_or_else(
+            || "untitled.csv".into(),
+            |n| n.to_string_lossy().into_owned(),
+        )
+    }
+
+    fn flash(&mut self, msg: String, ok: bool) {
+        self.flash = Some((msg, f64::NAN, ok)); // timestamp filled in on next frame
+    }
+
+    // ---------------------------------------------------------------- selection
+
+    /// Selected range as (top, left, bottom, right), inclusive.
+    fn range(&self) -> (usize, usize, usize, usize) {
+        (
+            self.sel.0.min(self.anchor.0),
+            self.sel.1.min(self.anchor.1),
+            self.sel.0.max(self.anchor.0),
+            self.sel.1.max(self.anchor.1),
+        )
+    }
+
+    fn is_multi(&self) -> bool {
+        self.sel != self.anchor
+    }
+
+    /// Select a single cell.
+    fn select(&mut self, cell: Cell) {
+        self.sel = cell;
+        self.anchor = cell;
+        self.scroll_to_sel = true;
+    }
+
+    fn select_range(&mut self, anchor: Cell, sel: Cell) {
+        self.anchor = anchor;
+        self.sel = sel;
+        self.scroll_to_sel = true;
+    }
+
+    fn clamp_sel(&mut self) {
+        let max = (self.sheet.rows() - 1, self.sheet.cols() - 1);
+        self.sel = (self.sel.0.min(max.0), self.sel.1.min(max.1));
+        self.anchor = (self.anchor.0.min(max.0), self.anchor.1.min(max.1));
+    }
+
+    fn move_sel(&mut self, dr: isize, dc: isize, extend: bool) {
+        let r = (self.sel.0 as isize + dr).clamp(0, self.sheet.rows() as isize - 1);
+        let c = (self.sel.1 as isize + dc).clamp(0, self.sheet.cols() as isize - 1);
+        self.sel = (r as usize, c as usize);
+        if !extend {
+            self.anchor = self.sel;
+        }
+        self.scroll_to_sel = true;
+    }
+
+    fn range_as_tsv(&self) -> String {
+        let (r0, c0, r1, c1) = self.range();
+        let mut out = String::new();
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                if c > c0 {
+                    out.push('\t');
+                }
+                // Tabs/newlines inside a cell would break the TSV shape.
+                out.push_str(&self.sheet.get(r, c).replace(['\t', '\n', '\r'], " "));
+            }
+            if r < r1 {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    // ---------------------------------------------------------------- edits
+
+    fn set_cell(&mut self, r: usize, c: usize, value: String) {
+        if self.sheet.get(r, c) == value {
+            return;
+        }
+        let old = self.sheet.set(r, c, value);
+        self.push_undo(Op::Cell { r, c, value: old });
+    }
+
+    /// Call *before* a multi-cell or structural change so it can be undone.
+    fn checkpoint(&mut self) {
+        let op = Op::Grid {
+            cells: self.sheet.snapshot(),
+            widths: self.widths.clone(),
+            sel: self.sel,
+            anchor: self.anchor,
+        };
+        self.push_undo(op);
+    }
+
+    fn push_undo(&mut self, op: Op) {
+        self.undo.push(op);
+        if self.undo.len() > 500 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.dirty = true;
+    }
+
+    fn apply(&mut self, op: Op) -> Op {
+        match op {
+            Op::Cell { r, c, value } => {
+                self.sheet.ensure(r, c);
+                let old = self.sheet.set(r, c, value);
+                self.select((r, c));
+                Op::Cell { r, c, value: old }
+            }
+            Op::Grid {
+                cells,
+                widths,
+                sel,
+                anchor,
+            } => {
+                let inverse = Op::Grid {
+                    cells: self.sheet.snapshot(),
+                    widths: self.widths.clone(),
+                    sel: self.sel,
+                    anchor: self.anchor,
+                };
+                self.sheet.restore(cells);
+                self.widths = widths;
+                self.select_range(anchor, sel);
+                inverse
+            }
+        }
+    }
+
+    fn undo(&mut self) {
+        if let Some(op) = self.undo.pop() {
+            let inv = self.apply(op);
+            self.redo.push(inv);
+            self.after_history_move();
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(op) = self.redo.pop() {
+            let inv = self.apply(op);
+            self.undo.push(inv);
+            self.after_history_move();
+        }
+    }
+
+    fn after_history_move(&mut self) {
+        self.dirty = true;
+        self.widths.resize(self.sheet.cols(), 120.0);
+        self.clamp_sel();
+        self.scroll_to_sel = true;
+    }
+
+    fn clear_range(&mut self) {
+        if !self.is_multi() {
+            self.set_cell(self.sel.0, self.sel.1, String::new());
+            return;
+        }
+        self.checkpoint();
+        let (r0, c0, r1, c1) = self.range();
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                self.sheet.set(r, c, String::new());
+            }
+        }
+    }
+
+    fn insert_row(&mut self, at: usize) {
+        self.checkpoint();
+        let at = at.max(1);
+        self.sheet.insert_row(at);
+        self.select((at, self.sel.1));
+    }
+
+    /// Delete every row in the selection (never the header).
+    fn delete_rows(&mut self) {
+        let (r0, _, r1, _) = self.range();
+        if r1 == 0 {
+            self.flash("The header row can't be deleted".into(), false);
+            return;
+        }
+        self.checkpoint();
+        let r0 = r0.max(1);
+        for r in (r0..=r1).rev() {
+            self.sheet.remove_row(r);
+        }
+        self.select((r0, self.sel.1));
+        self.clamp_sel();
+    }
+
+    fn insert_col(&mut self, at: usize) {
+        self.checkpoint();
+        self.sheet.insert_col(at);
+        let at = at.min(self.widths.len());
+        self.widths.insert(at, 140.0);
+        self.select((self.sel.0, at));
+    }
+
+    /// Delete every column in the selection (at least one must remain).
+    fn delete_cols(&mut self) {
+        let (_, c0, _, c1) = self.range();
+        if c1 - c0 + 1 >= self.sheet.cols() {
+            self.flash("Can't delete every column".into(), false);
+            return;
+        }
+        self.checkpoint();
+        for c in (c0..=c1).rev() {
+            self.sheet.remove_col(c);
+            self.widths.remove(c);
+        }
+        self.select((self.sel.0, c0));
+        self.clamp_sel();
+    }
+
+    fn sort(&mut self, c: usize, ascending: bool) {
+        self.checkpoint();
+        self.sheet.sort_by_col(c, ascending);
+    }
+
+    /// Paste clipboard text. Tab/newline separated text (e.g. copied from
+    /// another spreadsheet) fills a block starting at the top-left of the
+    /// selection; a single value pasted over a range fills the whole range.
+    fn paste(&mut self, text: &str) {
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let (r0, c0, r1, c1) = self.range();
+
+        if !text.contains('\t') && !text.contains('\n') {
+            if self.is_multi() {
+                self.checkpoint();
+                for r in r0..=r1 {
+                    for c in c0..=c1 {
+                        self.sheet.set(r, c, text.to_owned());
+                    }
+                }
+            } else {
+                self.set_cell(r0, c0, text.to_owned());
+            }
+            return;
+        }
+
+        self.checkpoint();
+        let (mut last_r, mut last_c) = (r0, c0);
+        for (dr, line) in text.lines().enumerate() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            for (dc, value) in line.split('\t').enumerate() {
+                self.sheet.ensure(r0 + dr, c0 + dc);
+                self.sheet.set(r0 + dr, c0 + dc, value.to_owned());
+                last_r = last_r.max(r0 + dr);
+                last_c = last_c.max(c0 + dc);
+            }
+        }
+        self.widths.resize(self.sheet.cols(), 140.0);
+        self.select_range((last_r, last_c), (r0, c0));
+    }
+
+    // ---------------------------------------------------------------- editing
+
+    fn start_edit(&mut self, initial: Option<String>) {
+        self.anchor = self.sel;
+        let buf = initial.unwrap_or_else(|| self.sheet.get(self.sel.0, self.sel.1).to_owned());
+        self.editing = Some(Editor { buf, fresh: true });
+    }
+
+    fn commit_edit(&mut self) {
+        if let Some(ed) = self.editing.take() {
+            self.set_cell(self.sel.0, self.sel.1, ed.buf);
+        }
+    }
+
+    // ---------------------------------------------------------------- input
+
+    fn handle_keys(&mut self, ctx: &egui::Context, page_rows: isize) {
+        let sc = |m, k| KeyboardShortcut::new(m, k);
+        let cmd = Modifiers::COMMAND;
+        let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let pressed = |s: KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(&s));
+
+        // File shortcuts work in every mode. Shift variants first: egui matches
+        // shortcuts "logically", so Ctrl+S would also match Ctrl+Shift+S.
+        if pressed(sc(cmd_shift, Key::S)) {
+            self.commit_edit();
+            self.save(true);
+        } else if pressed(sc(cmd, Key::S)) {
+            self.commit_edit();
+            self.save(false);
+        }
+        if pressed(sc(cmd, Key::O)) {
+            self.commit_edit();
+            self.guarded(Pending::OpenDialog);
+        }
+        if pressed(sc(cmd, Key::N)) {
+            self.commit_edit();
+            self.guarded(Pending::New);
+        }
+
+        if self.editing.is_some() {
+            // These must be taken before the TextEdit sees them.
+            let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+            let shift_key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, k));
+            if key(Key::Escape) {
+                self.editing = None;
+            } else if key(Key::Enter) {
+                self.commit_edit();
+                if self.sel.0 + 1 == self.sheet.rows() {
+                    // Enter on the last row grows the sheet: quick data entry.
+                    self.insert_row(self.sel.0 + 1);
+                } else {
+                    self.move_sel(1, 0, false);
+                }
+            } else if shift_key(Key::Enter) {
+                self.commit_edit();
+                self.move_sel(-1, 0, false);
+            } else if shift_key(Key::Tab) {
+                self.commit_edit();
+                self.move_sel(0, -1, false);
+            } else if key(Key::Tab) {
+                self.commit_edit();
+                self.move_sel(0, 1, false);
+            }
+            return;
+        }
+
+        if pressed(sc(cmd_shift, Key::Z)) || pressed(sc(cmd, Key::Y)) {
+            self.redo();
+        } else if pressed(sc(cmd, Key::Z)) {
+            self.undo();
+        }
+        if pressed(sc(cmd, Key::A)) {
+            self.anchor = (self.sheet.rows() - 1, self.sheet.cols() - 1);
+            self.sel = (0, 0);
+        }
+        if pressed(sc(cmd, Key::Enter)) {
+            self.insert_row(self.sel.0 + 1);
+        }
+        if pressed(sc(cmd, Key::Delete)) {
+            self.delete_rows();
+        }
+
+        let (rows, cols) = (self.sheet.rows() as isize, self.sheet.cols() as isize);
+        let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
+        let mut leftover = Vec::new();
+        for ev in events {
+            // Once a keystroke has opened the editor, the rest of this frame's
+            // typing belongs to it.
+            if let Some(ed) = &mut self.editing {
+                match &ev {
+                    egui::Event::Text(t) => ed.buf.push_str(t),
+                    _ => leftover.push(ev),
+                }
+                continue;
+            }
+            match &ev {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let jump = modifiers.command;
+                    let ext = modifiers.shift;
+                    let (r, c) = (self.sel.0 as isize, self.sel.1 as isize);
+                    match key {
+                        Key::ArrowUp => self.move_sel(if jump { -r } else { -1 }, 0, ext),
+                        Key::ArrowDown => self.move_sel(if jump { rows } else { 1 }, 0, ext),
+                        Key::ArrowLeft => self.move_sel(0, if jump { -c } else { -1 }, ext),
+                        Key::ArrowRight => self.move_sel(0, if jump { cols } else { 1 }, ext),
+                        Key::Tab if modifiers.shift => self.move_sel(0, -1, false),
+                        Key::Tab => self.move_sel(0, 1, false),
+                        Key::PageUp => self.move_sel(-page_rows, 0, ext),
+                        Key::PageDown => self.move_sel(page_rows, 0, ext),
+                        Key::Home if jump => self.move_sel(-r, -c, ext),
+                        Key::End if jump => self.move_sel(rows, cols, ext),
+                        Key::Home => self.move_sel(0, -c, ext),
+                        Key::End => self.move_sel(0, cols, ext),
+                        Key::Escape => self.anchor = self.sel,
+                        Key::Enter | Key::F2 => self.start_edit(None),
+                        Key::Delete | Key::Backspace => self.clear_range(),
+                        _ => leftover.push(ev),
+                    }
+                }
+                // Typing on a selected cell replaces its contents, like any spreadsheet.
+                egui::Event::Text(t) => self.start_edit(Some(t.clone())),
+                egui::Event::Copy => ctx.copy_text(self.range_as_tsv()),
+                egui::Event::Cut => {
+                    ctx.copy_text(self.range_as_tsv());
+                    self.clear_range();
+                }
+                egui::Event::Paste(text) => self.paste(text),
+                _ => leftover.push(ev),
+            }
+        }
+        ctx.input_mut(|i| i.events = leftover);
+    }
+
+    // ---------------------------------------------------------------- ui
+
+    fn autofit(&mut self, ctx: &egui::Context) {
+        let font = FontId::proportional(FONT_SIZE);
+        let sample = self.sheet.rows().min(2000);
+        self.widths = (0..self.sheet.cols())
+            .map(|c| self.measure_col(ctx, &font, c, sample))
+            .collect();
+        self.needs_autofit = false;
+    }
+
+    fn measure_col(&self, ctx: &egui::Context, font: &FontId, c: usize, sample: usize) -> f32 {
+        let widest = ctx.fonts_mut(|f| {
+            (0..sample)
+                .map(|r| {
+                    let text = self.sheet.get(r, c);
+                    if text.is_empty() {
+                        0.0
+                    } else {
+                        f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
+                            .size()
+                            .x
+                    }
+                })
+                .fold(0.0, f32::max)
+        });
+        (widest + 2.0 * PAD_X + 14.0).clamp(MIN_COL_W + 32.0, 380.0)
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        // Measure before `horizontal`, which would shrink the row to text height.
+        let h = ui.available_height();
+        ui.horizontal(|ui| {
+            ui.set_min_height(h);
+            // Flat, square, full-height buttons; a divider between groups.
+            let clicked = |ui: &mut egui::Ui, text: &str, hint: &str, enabled: bool| {
+                let font = FontId::proportional(FONT_SIZE);
+                let color = if enabled { t::TEXT } else { t::DIM };
+                let galley = ui.painter().layout_no_wrap(text.to_owned(), font, color);
+                let size = vec2(galley.size().x + 28.0, h);
+                let sense = if enabled {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                };
+                let (rect, resp) = ui.allocate_exact_size(size, sense);
+                if enabled && resp.is_pointer_button_down_on() {
+                    ui.painter().rect_filled(rect, 0.0, t::BLACK6);
+                } else if enabled && resp.hovered() {
+                    ui.painter().rect_filled(rect, 0.0, t::BLACK5);
+                }
+                let pos = rect.center() - galley.size() / 2.0;
+                ui.painter().galley(pos, galley, color);
+                resp.on_hover_text(hint).clicked()
+            };
+            let gap = |ui: &mut egui::Ui| {
+                // groups are split by a single cell-style line
+                divider(ui, h);
+            };
+            let (_, c0, r1, c1) = self.range();
+            if clicked(ui, "New", "Ctrl+N", true) {
+                self.commit_edit();
+                self.guarded(Pending::New);
+            }
+            if clicked(ui, "Open…", "Ctrl+O", true) {
+                self.commit_edit();
+                self.guarded(Pending::OpenDialog);
+            }
+            if clicked(ui, "Save", "Ctrl+S  (Ctrl+Shift+S: save as)", true) {
+                self.commit_edit();
+                self.save(false);
+            }
+            gap(ui);
+            if clicked(ui, "Undo", "Ctrl+Z", !self.undo.is_empty()) {
+                self.commit_edit();
+                self.undo();
+            }
+            if clicked(ui, "Redo", "Ctrl+Shift+Z", !self.redo.is_empty()) {
+                self.commit_edit();
+                self.redo();
+            }
+            gap(ui);
+            if clicked(ui, "+ Row", "Insert row below (Ctrl+Enter)", true) {
+                self.commit_edit();
+                self.insert_row(r1 + 1);
+            }
+            if clicked(ui, "− Row", "Delete selected rows (Ctrl+Delete)", r1 > 0) {
+                self.commit_edit();
+                self.delete_rows();
+            }
+            if clicked(ui, "+ Column", "Insert column to the right", true) {
+                self.commit_edit();
+                self.insert_col(c1 + 1);
+            }
+            let can_del_col = c1 - c0 + 1 < self.sheet.cols();
+            if clicked(ui, "− Column", "Delete selected columns", can_del_col) {
+                self.commit_edit();
+                self.delete_cols();
+            }
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.0, t::BAR_LINE);
+        ui.horizontal_centered(|ui| {
+            ui.add_space(4.0);
+            let cell_ref = |(r, c): Cell| {
+                if r == 0 {
+                    format!("{} header", col_name(c))
+                } else {
+                    format!("{}{}", col_name(c), r)
+                }
+            };
+            let (r0, c0, r1, c1) = self.range();
+            let label = if self.is_multi() {
+                format!("{}:{}", cell_ref((r0, c0)), cell_ref((r1, c1)))
+            } else {
+                cell_ref(self.sel)
+            };
+            ui.label(egui::RichText::new(label).monospace().color(t::ACCENT));
+
+            // Quick stats over the selection, e.g. your average rating.
+            if self.is_multi() {
+                let n = (r1 - r0 + 1) * (c1 - c0 + 1);
+                let mut text = format!("{n} cells");
+                if n <= 200_000 {
+                    let nums: Vec<f64> = (r0..=r1)
+                        .flat_map(|r| (c0..=c1).map(move |c| (r, c)))
+                        .filter_map(|(r, c)| self.sheet.get(r, c).trim().parse::<f64>().ok())
+                        .collect();
+                    if nums.len() > 1 {
+                        let sum: f64 = nums.iter().sum();
+                        let avg = sum / nums.len() as f64;
+                        text += &format!("  ·  sum {}  ·  avg {}", fmt_num(sum), fmt_num(avg));
+                    }
+                }
+                ui.separator();
+                ui.label(egui::RichText::new(text).color(t::PINK));
+            }
+
+            ui.separator();
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} rows × {} columns",
+                    self.sheet.rows() - 1,
+                    self.sheet.cols()
+                ))
+                .color(t::GRAY),
+            );
+            ui.separator();
+            let path = self
+                .path
+                .as_ref()
+                .map_or_else(|| "not saved yet".into(), |p| p.display().to_string());
+            let modified = if self.dirty { " (modified)" } else { "" };
+            ui.label(egui::RichText::new(format!("{}{modified}", self.file_name())).color(t::GRAY))
+                .on_hover_text(path);
+
+            let now = ui.input(|i| i.time);
+            if let Some((msg, ts, ok)) = &mut self.flash {
+                if ts.is_nan() {
+                    *ts = now;
+                }
+                if now - *ts < 4.0 {
+                    ui.separator();
+                    let color = if *ok { t::GREEN } else { t::ORANGE };
+                    ui.label(egui::RichText::new(msg.as_str()).color(color));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(500));
+                } else {
+                    self.flash = None;
+                }
+            }
+
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.0);
+                const HINT: &str =
+                    "Enter edit · Shift+arrows/drag select · Ctrl+Z undo · right-click for more";
+                // Only show the hint if it fits next to everything else.
+                let width = ui.fonts_mut(|f| {
+                    f.layout_no_wrap(HINT.into(), FontId::proportional(FONT_SIZE), t::DIM)
+                        .size()
+                        .x
+                });
+                if ui.available_width() > width + 24.0 {
+                    ui.label(egui::RichText::new(HINT).color(t::BAR_HINT));
+                }
+            });
+        });
+    }
+
+    fn grid(&mut self, ui: &mut egui::Ui) {
+        let rows = self.sheet.rows();
+        let cols = self.sheet.cols();
+        let font = FontId::proportional(FONT_SIZE);
+        let line = Stroke::new(1.0, t::GRIDLINE);
+
+        // Row-number gutter width grows with the number of digits.
+        let digits = (rows.max(1) as f32).log10().floor() + 1.0;
+        let gutter = (digits * 9.0 + 2.0 * PAD_X).max(44.0);
+
+        let mut xs = Vec::with_capacity(cols + 1);
+        let mut x = gutter;
+        for &w in &self.widths {
+            xs.push(x);
+            x += w;
+        }
+        xs.push(x);
+        let total = vec2(x + 40.0, HEADER_H + (rows - 1) as f32 * ROW_H + ROW_H * 2.0);
+
+        let mut resize_drag: Option<(usize, f32)> = None;
+        let mut autofit_col: Option<usize> = None;
+
+        egui::ScrollArea::both()
+            .auto_shrink(false)
+            .show_viewport(ui, |ui, viewport| {
+                let (rect, resp) = ui.allocate_exact_size(total, Sense::click_and_drag());
+                let origin = rect.min;
+                let vis = viewport.translate(origin.to_vec2());
+                let painter = ui.painter_at(vis);
+
+                // Which rows / columns are on screen.
+                let first_row =
+                    (((viewport.min.y - HEADER_H) / ROW_H).floor().max(0.0) as usize + 1).min(rows);
+                let last_row =
+                    (((viewport.max.y - HEADER_H) / ROW_H).ceil().max(0.0) as usize + 2).min(rows);
+                let first_col = xs[..cols]
+                    .partition_point(|&x0| x0 < viewport.min.x)
+                    .saturating_sub(1);
+                let last_col = xs[..cols]
+                    .partition_point(|&x0| x0 < viewport.max.x)
+                    .min(cols);
+
+                let col_x = |c: usize| origin.x + xs[c];
+                let row_y = |r: usize| origin.y + HEADER_H + (r as f32 - 1.0) * ROW_H;
+                let cell_rect = |r: usize, c: usize| -> Rect {
+                    let y = if r == 0 { vis.top() } else { row_y(r) };
+                    let h = if r == 0 { HEADER_H } else { ROW_H };
+                    Rect::from_min_size(pos2(col_x(c), y), vec2(xs[c + 1] - xs[c], h))
+                };
+
+                let (r0, c0, r1, c1) = self.range();
+                let multi = self.is_multi();
+                let editing = self.editing.is_some();
+
+                painter.rect_filled(vis, 0.0, t::GRID_BG);
+
+                // --- body
+                for r in first_row..last_row {
+                    let y = row_y(r);
+                    let row_rect =
+                        Rect::from_min_max(pos2(col_x(0), y), pos2(col_x(cols), y + ROW_H));
+                    if r % 2 == 0 {
+                        painter.rect_filled(row_rect, 0.0, t::STRIPE);
+                    }
+                    if r == self.sel.0 && !multi {
+                        painter.rect_filled(row_rect, 0.0, t::CURSOR_LINE);
+                    }
+                }
+                // Range fill sits under the text.
+                let body_range = (multi && r1 >= 1).then(|| {
+                    Rect::from_min_max(
+                        pos2(col_x(c0), row_y(r0.max(1))),
+                        pos2(col_x(c1 + 1), row_y(r1) + ROW_H),
+                    )
+                });
+                if let Some(br) = body_range {
+                    painter.rect_filled(br, 0.0, t::RANGE_FILL);
+                }
+                for r in first_row..last_row {
+                    for c in first_col..last_col {
+                        let text = self.sheet.get(r, c);
+                        if !text.is_empty() {
+                            paint_cell_text(&painter, cell_rect(r, c), text, &font);
+                        }
+                    }
+                }
+                // Grid lines.
+                for c in first_col..=last_col.min(cols) {
+                    painter.vline(col_x(c), vis.y_range(), line);
+                }
+                for r in first_row..=last_row {
+                    let y = origin.y + HEADER_H + (r as f32 - 1.0) * ROW_H;
+                    painter.hline(col_x(0)..=col_x(cols), y, line);
+                }
+                if let Some(br) = body_range {
+                    painter.rect_stroke(br, 0.0, Stroke::new(1.0, t::ACCENT), StrokeKind::Inside);
+                }
+                if self.sel.0 > 0 && !editing {
+                    painter.rect_stroke(
+                        cell_rect(self.sel.0, self.sel.1),
+                        CornerRadius::same(2),
+                        Stroke::new(2.0, t::ACCENT),
+                        StrokeKind::Inside,
+                    );
+                }
+
+                // --- sticky row-number gutter
+                let gutter_rect = Rect::from_min_size(vis.min, vec2(gutter, vis.height()));
+                painter.rect_filled(gutter_rect, 0.0, t::HEADER_BG);
+                for r in first_row..last_row {
+                    let rr = Rect::from_min_size(pos2(vis.left(), row_y(r)), vec2(gutter, ROW_H));
+                    let selected = (r0..=r1).contains(&r);
+                    if selected {
+                        painter.rect_filled(rr, 0.0, t::HEADER_SEL);
+                    }
+                    painter.text(
+                        pos2(rr.right() - PAD_X, rr.center().y),
+                        Align2::RIGHT_CENTER,
+                        r.to_string(),
+                        FontId::monospace(FONT_SIZE - 2.0),
+                        if selected { t::ACCENT } else { t::DIM },
+                    );
+                }
+                painter.vline(gutter_rect.right(), vis.y_range(), line);
+
+                // --- sticky header row
+                let header_rect = Rect::from_min_size(vis.min, vec2(vis.width(), HEADER_H));
+                painter.rect_filled(header_rect, 0.0, t::HEADER_BG);
+                for c in first_col..last_col {
+                    let cr = cell_rect(0, c);
+                    let in_cols = (c0..=c1).contains(&c);
+                    if in_cols {
+                        painter.rect_filled(cr, 0.0, t::HEADER_SEL);
+                    }
+                    if in_cols && multi && r0 == 0 {
+                        painter.rect_filled(cr, 0.0, t::RANGE_FILL);
+                    }
+                    let text = self.sheet.get(0, c);
+                    let (shown, color) = if text.is_empty() {
+                        (col_name(c), t::DIM)
+                    } else {
+                        (text.to_owned(), t::HEADER_TEXT)
+                    };
+                    let clip = painter.with_clip_rect(cr.shrink2(vec2(PAD_X, 0.0)).intersect(vis));
+                    let p = pos2(cr.left() + PAD_X, cr.center().y);
+                    let bold = FontId::new(FONT_SIZE, crate::fonts::bold());
+                    clip.text(p, Align2::LEFT_CENTER, &shown, bold, color);
+                    painter.vline(cr.right(), header_rect.y_range(), line);
+                }
+                painter.hline(header_rect.x_range(), header_rect.bottom(), line);
+                if self.sel.0 == 0 && !editing {
+                    painter.rect_stroke(
+                        cell_rect(0, self.sel.1),
+                        CornerRadius::same(2),
+                        Stroke::new(2.0, t::ACCENT),
+                        StrokeKind::Inside,
+                    );
+                }
+                // Corner.
+                let corner = Rect::from_min_size(vis.min, vec2(gutter, HEADER_H));
+                painter.rect_filled(corner, 0.0, t::HEADER_BG);
+                painter.vline(corner.right(), corner.y_range(), line);
+                painter.hline(corner.x_range(), corner.bottom(), line);
+
+                // --- mouse
+                // Map a point to a cell. With `clamp`, points outside the grid snap
+                // to the nearest edge cell (used while drag-selecting).
+                let hit = |p: Pos2, clamp: bool, allow_header: bool| -> Option<Hit> {
+                    if !clamp && !vis.contains(p) {
+                        return None;
+                    }
+                    let gutter_hit = p.x < vis.left() + gutter;
+                    let cx = (p.x - origin.x).max(xs[0]);
+                    let c = xs[..cols].partition_point(|&x0| x0 <= cx).saturating_sub(1);
+                    if !clamp && cx >= xs[cols] && !gutter_hit {
+                        return None;
+                    }
+                    let in_header = p.y < vis.top() + HEADER_H;
+                    let r = if in_header && allow_header {
+                        0
+                    } else {
+                        let r = ((p.y - origin.y - HEADER_H) / ROW_H).floor() + 1.0;
+                        let r = if in_header {
+                            (first_row as f32).max(r)
+                        } else {
+                            r
+                        };
+                        if !clamp && r >= rows as f32 {
+                            return None;
+                        }
+                        (r.max(1.0) as usize).min(rows - 1)
+                    };
+                    Some(Hit {
+                        r,
+                        c,
+                        gutter: gutter_hit,
+                    })
+                };
+
+                // Column resize handles on header borders (registered after `resp`, so they win).
+                for c in first_col..last_col {
+                    let x = col_x(c + 1);
+                    let handle = Rect::from_center_size(
+                        pos2(x, vis.top() + HEADER_H / 2.0),
+                        vec2(8.0, HEADER_H),
+                    );
+                    let h = ui.interact(
+                        handle,
+                        Id::unique(("col-resize", c)),
+                        Sense::click_and_drag(),
+                    );
+                    if h.hovered() || h.dragged() {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                        painter.vline(x, header_rect.y_range(), Stroke::new(2.0, t::ACCENT));
+                    }
+                    if h.dragged() {
+                        resize_drag = Some((c, h.drag_delta().x));
+                    }
+                    if h.double_clicked() {
+                        autofit_col = Some(c);
+                    }
+                }
+
+                let (primary_pressed, primary_down, secondary, shift, pointer) = ui.input(|i| {
+                    (
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_down(),
+                        i.pointer.secondary_pressed(),
+                        i.modifiers.shift,
+                        i.pointer.interact_pos(),
+                    )
+                });
+
+                let on_corner = pointer.is_some_and(|p| corner.contains(p));
+                if on_corner {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+
+                // Press on the top-left corner: select the whole sheet.
+                if primary_pressed && resp.hovered() && on_corner {
+                    self.commit_edit();
+                    self.anchor = (self.sheet.rows() - 1, self.sheet.cols() - 1);
+                    self.sel = (0, 0);
+                    self.dragging = None;
+                }
+                // Press: select a cell (or a whole row from the gutter); Shift extends.
+                else if (primary_pressed || secondary)
+                    && resp.hovered()
+                    && !on_corner
+                    && let Some(h) = pointer.and_then(|p| hit(p, false, true))
+                {
+                    let cell = (h.r, h.c);
+                    if self.editing.is_some() && cell != self.sel {
+                        self.commit_edit();
+                    }
+                    let (rr0, cc0, rr1, cc1) = self.range();
+                    let inside = (rr0..=rr1).contains(&h.r) && (cc0..=cc1).contains(&h.c);
+                    if secondary && inside && !h.gutter {
+                        // Right-click inside the selection keeps it for the menu.
+                    } else if h.gutter {
+                        let a = if shift { self.anchor.0 } else { h.r };
+                        self.anchor = (a, cols - 1);
+                        self.sel = (h.r, 0);
+                        self.dragging = primary_pressed.then_some(Drag::Rows);
+                    } else if shift && primary_pressed {
+                        self.sel = cell;
+                        self.dragging = Some(Drag::Cells);
+                    } else {
+                        self.sel = cell;
+                        self.anchor = cell;
+                        self.dragging = primary_pressed.then_some(Drag::Cells);
+                    }
+                }
+
+                // Drag: extend the selection, scrolling when the pointer leaves the grid.
+                if let Some(mode) = self.dragging {
+                    if !primary_down {
+                        self.dragging = None;
+                    } else if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
+                        let allow_header = self.anchor.0 == 0;
+                        if let Some(h) = hit(p, true, allow_header) {
+                            self.sel = match mode {
+                                Drag::Cells => (h.r, h.c),
+                                Drag::Rows => (h.r, 0),
+                            };
+                        }
+                        let inner = Rect::from_min_max(vis.min + vec2(gutter, HEADER_H), vis.max);
+                        let mut d = vec2(0.0, 0.0);
+                        if p.y > inner.bottom() {
+                            d.y = -(p.y - inner.bottom());
+                        } else if p.y < inner.top() && !allow_header {
+                            d.y = inner.top() - p.y;
+                        }
+                        if mode == Drag::Cells {
+                            if p.x > inner.right() {
+                                d.x = -(p.x - inner.right());
+                            } else if p.x < inner.left() {
+                                d.x = inner.left() - p.x;
+                            }
+                        }
+                        if d != vec2(0.0, 0.0) {
+                            ui.scroll_with_delta(d * 0.3);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                }
+
+                if resp.double_clicked() && self.editing.is_none() {
+                    self.start_edit(None);
+                }
+
+                // Right-click menu.
+                let menu_sel = self.sel;
+                let (mr0, mc0, mr1, mc1) = self.range();
+                let n_rows = mr1 - mr0.max(1) + 1;
+                let n_cols = mc1 - mc0 + 1;
+                let plural = |n: usize, word: &str| {
+                    if n == 1 {
+                        word.to_owned()
+                    } else {
+                        format!("{n} {word}s")
+                    }
+                };
+                resp.context_menu(|ui| {
+                    ui.set_min_width(200.0);
+                    if ui.button("Insert row above").clicked() {
+                        self.insert_row(mr0);
+                        ui.close();
+                    }
+                    if ui.button("Insert row below").clicked() {
+                        self.insert_row(mr1 + 1);
+                        ui.close();
+                    }
+                    let label = format!("Delete {}", plural(n_rows, "row"));
+                    if ui.add_enabled(mr1 > 0, egui::Button::new(label)).clicked() {
+                        self.delete_rows();
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Insert column left").clicked() {
+                        self.insert_col(mc0);
+                        ui.close();
+                    }
+                    if ui.button("Insert column right").clicked() {
+                        self.insert_col(mc1 + 1);
+                        ui.close();
+                    }
+                    let label = format!("Delete {}", plural(n_cols, "column"));
+                    if ui
+                        .add_enabled(n_cols < cols, egui::Button::new(label))
+                        .clicked()
+                    {
+                        self.delete_cols();
+                        ui.close();
+                    }
+                    ui.separator();
+                    let name = match self.sheet.get(0, menu_sel.1) {
+                        "" => col_name(menu_sel.1),
+                        h => h.to_owned(),
+                    };
+                    if ui.button(format!("Sort by {name} ↑")).clicked() {
+                        self.sort(menu_sel.1, true);
+                        ui.close();
+                    }
+                    if ui.button(format!("Sort by {name} ↓")).clicked() {
+                        self.sort(menu_sel.1, false);
+                        ui.close();
+                    }
+                    if ui.button("Fit column width").clicked() {
+                        autofit_col = Some(menu_sel.1);
+                        ui.close();
+                    }
+                });
+
+                // --- in-cell editor
+                if self.editing.is_some() && self.sel.0 < rows && self.sel.1 < cols {
+                    let cr = cell_rect(self.sel.0, self.sel.1);
+                    let edit_rect =
+                        Rect::from_min_size(cr.min, vec2(cr.width().max(220.0), cr.height()));
+                    painter.rect_filled(edit_rect, CornerRadius::same(2), t::BLACK2);
+                    painter.rect_stroke(
+                        edit_rect,
+                        CornerRadius::same(2),
+                        Stroke::new(2.0, t::ACCENT),
+                        StrokeKind::Inside,
+                    );
+
+                    let id = Id::unique("cell-editor");
+                    let ed = self.editing.as_mut().unwrap();
+                    if ed.fresh {
+                        let mut state =
+                            egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                        let end = egui::text::CCursor::new(ed.buf.chars().count());
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                        state.store(ui.ctx(), id);
+                    }
+                    let r = ui.put(
+                        edit_rect.shrink2(vec2(PAD_X - 2.0, 2.0)),
+                        egui::TextEdit::singleline(&mut ed.buf)
+                            .id(id)
+                            .font(font.clone())
+                            .text_color(t::TEXT)
+                            .frame(egui::Frame::NONE)
+                            .margin(vec2(2.0, 0.0))
+                            .align(Align2::LEFT_CENTER)
+                            .return_key(None)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ed.fresh {
+                        r.request_focus();
+                        ed.fresh = false;
+                    } else if r.lost_focus() {
+                        // Clicked somewhere else (toolbar, outside the grid, …).
+                        self.commit_edit();
+                    }
+                }
+
+                // Keep the cursor cell on screen after keyboard moves.
+                if self.scroll_to_sel && self.dragging.is_none() {
+                    self.scroll_to_sel = false;
+                    let (r, c) = self.sel;
+                    let mut target = cell_rect(r.max(1), c);
+                    target.min -= vec2(gutter, HEADER_H);
+                    if r == 0 {
+                        // Header is sticky: only scroll horizontally.
+                        target.min.y = vis.top();
+                        target.max.y = vis.top() + 1.0;
+                    }
+                    ui.scroll_to_rect(target, None);
+                }
+                self.scroll_to_sel = false;
+            });
+
+        if let Some((c, dx)) = resize_drag {
+            self.widths[c] = (self.widths[c] + dx).max(MIN_COL_W);
+        }
+        if let Some(c) = autofit_col {
+            let font = FontId::proportional(FONT_SIZE);
+            self.widths[c] = self.measure_col(ui.ctx(), &font, c, self.sheet.rows().min(2000));
+        }
+    }
+
+    fn confirm_dialog(&mut self, ctx: &egui::Context) {
+        if self.pending.is_none() {
+            return;
+        }
+        let mut choice = None;
+        egui::Modal::new(Id::unique("unsaved")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.heading("Unsaved changes");
+            ui.add_space(4.0);
+            ui.label(format!("Save changes to {} first?", self.file_name()));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Save").clicked() {
+                    choice = Some(0);
+                }
+                if ui.button("Discard").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    choice = Some(2);
+                }
+            });
+        });
+        match choice {
+            Some(0) if self.save(false) => {
+                let action = self.pending.take().unwrap();
+                self.run_pending(action);
+            }
+            Some(1) => {
+                self.dirty = false;
+                let action = self.pending.take().unwrap();
+                self.run_pending(action);
+            }
+            Some(2) => self.pending = None,
+            _ => {}
+        }
+    }
+}
+
+fn fmt_num(x: f64) -> String {
+    if x.fract() == 0.0 && x.abs() < 1e15 {
+        format!("{x:.0}")
+    } else {
+        let s = format!("{x:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+fn paint_cell_text(painter: &egui::Painter, cell: Rect, text: &str, font: &FontId) {
+    let inner = cell.shrink2(vec2(PAD_X, 0.0));
+    let clip = painter.with_clip_rect(inner.intersect(painter.clip_rect()));
+    // Only show the first line of multi-line cells.
+    let first = text.lines().next().unwrap_or("");
+    let shown = if first.len() < text.len() {
+        format!("{first} …")
+    } else {
+        first.to_owned()
+    };
+    if looks_numeric(text) {
+        let p = pos2(inner.right(), inner.center().y);
+        clip.text(p, Align2::RIGHT_CENTER, shown, font.clone(), t::NUMBER);
+    } else {
+        let p = pos2(inner.left(), inner.center().y);
+        clip.text(p, Align2::LEFT_CENTER, shown, font.clone(), t::TEXT);
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        if self.needs_autofit {
+            self.autofit(&ctx);
+        }
+
+        // Drag a CSV onto the window to open it.
+        let dropped = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .find(|p| !p.as_os_str().is_empty())
+        });
+        if let Some(p) = dropped {
+            self.commit_edit();
+            self.guarded(Pending::Open(p));
+        }
+
+        // Closing the window with unsaved changes asks first.
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.commit_edit();
+            self.pending = Some(Pending::Quit);
+        }
+        if self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        if self.pending.is_none() {
+            let page_rows = (ctx.content_rect().height() / ROW_H) as isize - 3;
+            self.handle_keys(&ctx, page_rows.max(1));
+            // Nothing but the cell editor should ever hold keyboard focus.
+            if self.editing.is_none()
+                && let Some(id) = ctx.memory(|m| m.focused())
+            {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+        }
+
+        egui::Panel::top("toolbar")
+            .exact_size(36.0)
+            .frame(egui::Frame::new().fill(t::BAR_BG))
+            .show(ui, |ui| self.toolbar(ui));
+        egui::Panel::bottom("status")
+            .exact_size(28.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(t::BAR_BG)
+                    .inner_margin(egui::Margin::symmetric(6, 0)),
+            )
+            .show(ui, |ui| self.status_bar(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.grid(ui));
+
+        self.confirm_dialog(&ctx);
+
+        let title = format!(
+            "{}{} — vibe-sheet",
+            if self.dirty { "• " } else { "" },
+            self.file_name()
+        );
+        if title != self.last_title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+    }
+}
+
+/// A 1px vertical line, like a grid line between cells.
+fn divider(ui: &mut egui::Ui, h: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(1.0, h), Sense::hover());
+    ui.painter().vline(
+        rect.center().x,
+        rect.y_range(),
+        Stroke::new(1.0, t::BAR_LINE),
+    );
+}

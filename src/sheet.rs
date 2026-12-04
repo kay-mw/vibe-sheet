@@ -1,0 +1,266 @@
+//! The spreadsheet data model: a rectangular grid of strings.
+//! Row 0 is the header row.
+
+use std::cmp::Ordering;
+use std::path::Path;
+
+#[derive(Clone)]
+pub struct Sheet {
+    cells: Vec<Vec<String>>,
+    cols: usize,
+}
+
+impl Sheet {
+    pub fn new_blank() -> Self {
+        let mut s = Self {
+            cells: vec![vec![
+                "Column 1".into(),
+                "Column 2".into(),
+                "Column 3".into(),
+            ]],
+            cols: 3,
+        };
+        for _ in 0..20 {
+            s.cells.push(vec![String::new(); 3]);
+        }
+        s
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let delimiter = delimiter_for(path);
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .delimiter(delimiter)
+            .from_path(path)
+            .map_err(|e| e.to_string())?;
+
+        let mut cells = Vec::new();
+        for record in reader.records() {
+            let record = record.map_err(|e| e.to_string())?;
+            cells.push(record.iter().map(str::to_owned).collect::<Vec<_>>());
+        }
+        if cells.is_empty() {
+            cells.push(vec!["Column 1".into()]);
+        }
+        let mut sheet = Self { cells, cols: 0 };
+        sheet.normalize();
+        Ok(sheet)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        let delimiter = delimiter_for(path);
+        // Write to a temp file then rename, so a crash never leaves a half-written CSV.
+        let tmp = path.with_extension("vibe-sheet-tmp");
+        {
+            let mut w = csv::WriterBuilder::new()
+                .delimiter(delimiter)
+                .from_path(&tmp)
+                .map_err(|e| e.to_string())?;
+            // Trailing rows with nothing in them aren't worth writing out.
+            let used = self
+                .cells
+                .iter()
+                .rposition(|row| row.iter().any(|c| !c.is_empty()))
+                .map_or(1, |last| last + 1);
+            for row in &self.cells[..used] {
+                w.write_record(row).map_err(|e| e.to_string())?;
+            }
+            w.flush().map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    /// Pad every row to the same width.
+    fn normalize(&mut self) {
+        self.cols = self.cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        for row in &mut self.cells {
+            row.resize(self.cols, String::new());
+        }
+    }
+
+    /// Total rows including the header row.
+    pub fn rows(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn get(&self, r: usize, c: usize) -> &str {
+        self.cells
+            .get(r)
+            .and_then(|row| row.get(c))
+            .map_or("", String::as_str)
+    }
+
+    /// Sets a cell and returns the previous value.
+    pub fn set(&mut self, r: usize, c: usize, value: String) -> String {
+        std::mem::replace(&mut self.cells[r][c], value)
+    }
+
+    /// Grow the grid so (r, c) exists.
+    pub fn ensure(&mut self, r: usize, c: usize) {
+        if c >= self.cols {
+            self.cols = c + 1;
+            for row in &mut self.cells {
+                row.resize(self.cols, String::new());
+            }
+        }
+        while self.cells.len() <= r {
+            self.cells.push(vec![String::new(); self.cols]);
+        }
+    }
+
+    pub fn insert_row(&mut self, at: usize) {
+        self.cells
+            .insert(at.min(self.cells.len()), vec![String::new(); self.cols]);
+    }
+
+    pub fn remove_row(&mut self, at: usize) {
+        if at > 0 && at < self.cells.len() {
+            self.cells.remove(at);
+        }
+    }
+
+    pub fn insert_col(&mut self, at: usize) {
+        let at = at.min(self.cols);
+        for row in &mut self.cells {
+            row.insert(at, String::new());
+        }
+        self.cols += 1;
+    }
+
+    pub fn remove_col(&mut self, at: usize) {
+        if self.cols > 1 && at < self.cols {
+            for row in &mut self.cells {
+                row.remove(at);
+            }
+            self.cols -= 1;
+        }
+    }
+
+    /// Sort data rows (not the header) by a column. Numbers sort numerically,
+    /// text case-insensitively, and empty cells always go last.
+    pub fn sort_by_col(&mut self, c: usize, ascending: bool) {
+        self.cells[1..].sort_by(|a, b| {
+            let (a, b) = (a[c].trim(), b[c].trim());
+            match (a.is_empty(), b.is_empty()) {
+                (true, true) => return Ordering::Equal,
+                (true, false) => return Ordering::Greater,
+                (false, true) => return Ordering::Less,
+                _ => {}
+            }
+            let ord = match (a.parse::<f64>(), b.parse::<f64>()) {
+                (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                _ => a.to_lowercase().cmp(&b.to_lowercase()),
+            };
+            if ascending { ord } else { ord.reverse() }
+        });
+    }
+
+    /// Whole-grid copy, used for undo of structural changes.
+    pub fn snapshot(&self) -> Vec<Vec<String>> {
+        self.cells.clone()
+    }
+
+    pub fn restore(&mut self, cells: Vec<Vec<String>>) {
+        self.cells = cells;
+        self.normalize();
+    }
+}
+
+fn delimiter_for(path: &Path) -> u8 {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("tsv") => b'\t',
+        _ => b',',
+    }
+}
+
+pub fn looks_numeric(s: &str) -> bool {
+    let s = s.trim();
+    !s.is_empty() && s.parse::<f64>().is_ok()
+}
+
+/// Spreadsheet-style column name: 0 -> A, 25 -> Z, 26 -> AA.
+pub fn col_name(mut c: usize) -> String {
+    let mut out = Vec::new();
+    loop {
+        out.push(b'A' + (c % 26) as u8);
+        if c < 26 {
+            break;
+        }
+        c = c / 26 - 1;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn col_names() {
+        assert_eq!(col_name(0), "A");
+        assert_eq!(col_name(25), "Z");
+        assert_eq!(col_name(26), "AA");
+        assert_eq!(col_name(27), "AB");
+    }
+
+    #[test]
+    fn round_trip_with_quotes_and_ragged_rows() {
+        let dir = std::env::temp_dir().join(format!("vibe-sheet-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.csv");
+        std::fs::write(&p, "a,b,c\n1,\"x, y\"\n\"multi\nline\",2,3,4\n").unwrap();
+        let s = Sheet::load(&p).unwrap();
+        assert_eq!(s.cols(), 4);
+        assert_eq!(s.rows(), 3);
+        assert_eq!(s.get(1, 1), "x, y");
+        assert_eq!(s.get(2, 0), "multi\nline");
+        s.save(&p).unwrap();
+        let s2 = Sheet::load(&p).unwrap();
+        assert_eq!(s2.snapshot(), s.snapshot());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sort_numeric_then_empty_last() {
+        let mut s = Sheet::new_blank();
+        s.restore(vec![
+            vec!["h".into()],
+            vec!["10".into()],
+            vec!["".into()],
+            vec!["9".into()],
+            vec!["abc".into()],
+        ]);
+        s.sort_by_col(0, true);
+        let col: Vec<_> = (1..s.rows()).map(|r| s.get(r, 0).to_owned()).collect();
+        assert_eq!(col, ["9", "10", "abc", ""]);
+        s.sort_by_col(0, false);
+        let col: Vec<_> = (1..s.rows()).map(|r| s.get(r, 0).to_owned()).collect();
+        assert_eq!(col, ["abc", "10", "9", ""]);
+    }
+}
+
+#[cfg(test)]
+mod save_tests {
+    use super::*;
+
+    #[test]
+    fn trailing_empty_rows_are_not_saved() {
+        let dir = std::env::temp_dir().join(format!("vibe-sheet-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.csv");
+        let mut s = Sheet::new_blank(); // header + 20 empty rows
+        s.set(2, 1, "x".into());
+        s.save(&p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(text, "Column 1,Column 2,Column 3\n,,\n,x,\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
