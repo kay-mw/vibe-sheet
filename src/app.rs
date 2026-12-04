@@ -61,6 +61,9 @@ fn cell_matches(cell: &str, query: &str, query_lower: &str) -> bool {
     }
 }
 
+/// Vim leader key, as in most Neovim setups: Space.
+const LEADER: char = ' ';
+
 /// Vim visual mode.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Visual {
@@ -366,6 +369,22 @@ impl App {
     /// A Vim normal-mode keystroke. Unknown keys do nothing, so stray typing
     /// never edits a cell.
     fn vim_command(&mut self, ch: char) {
+        // Leader (Space) commands. Space+1…9: jump to that column, keeping the row.
+        if self.vim_pending == Some(LEADER) {
+            self.vim_pending = None;
+            self.vim_count = 0;
+            if let Some(d) = ch.to_digit(10).filter(|&d| d >= 1) {
+                let col = (d as usize - 1).min(self.sheet.cols() - 1);
+                let ext = self.visual != Visual::Off;
+                self.move_sel(0, col as isize - self.sel.1 as isize, ext);
+            }
+            return;
+        }
+        if ch == LEADER {
+            self.vim_pending = Some(LEADER);
+            return;
+        }
+
         // Counts: `5j`, `3dd`. A leading 0 is the "first column" command instead.
         if let Some(d) = ch.to_digit(10)
             && (d != 0 || self.vim_count > 0)
@@ -1076,11 +1095,6 @@ impl App {
                         Key::D if modifiers.ctrl => self.move_sel(page_rows / 2, 0, ext),
                         Key::U if modifiers.ctrl => self.move_sel(-page_rows / 2, 0, ext),
                         Key::R if modifiers.ctrl => self.redo(),
-                        // Ctrl+1…9: jump to that column, keeping the row.
-                        k if modifiers.ctrl && column_key(*k).is_some() => {
-                            let col = column_key(*k).unwrap().min(self.sheet.cols() - 1);
-                            self.move_sel(0, col as isize - c, ext);
-                        }
                         Key::Enter | Key::F2 => self.start_edit(None),
                         Key::Delete | Key::Backspace => self.clear_range(),
                         _ => leftover.push(ev),
@@ -1247,7 +1261,11 @@ impl App {
                 showcmd += &self.vim_count.to_string();
             }
             if let Some(p) = self.vim_pending {
-                showcmd.push(p);
+                if p == LEADER {
+                    showcmd += "<leader>";
+                } else {
+                    showcmd.push(p);
+                }
             }
             if !showcmd.is_empty() {
                 ui.label(egui::RichText::new(showcmd).monospace().color(t::YELLOW));
@@ -2169,22 +2187,6 @@ fn divider(ui: &mut egui::Ui, h: f32) {
     );
 }
 
-/// Ctrl+1…9 column shortcuts: the 0-based column for a number key.
-fn column_key(key: Key) -> Option<usize> {
-    const KEYS: [Key; 9] = [
-        Key::Num1,
-        Key::Num2,
-        Key::Num3,
-        Key::Num4,
-        Key::Num5,
-        Key::Num6,
-        Key::Num7,
-        Key::Num8,
-        Key::Num9,
-    ];
-    KEYS.iter().position(|&k| k == key)
-}
-
 #[cfg(test)]
 mod vim_tests {
     use super::*;
@@ -2432,14 +2434,46 @@ mod vim_tests {
         keys(&mut a, "y");
         assert!(matches!(a.register, Some(Register::Block(ref b)) if b.len() == 3));
     }
+    /// Like `app()` but with 6 columns.
+    fn wide_app() -> App {
+        let mut a = app();
+        a.sheet.ensure(5, 5);
+        a.widths = vec![100.0; 6];
+        a
+    }
 
     #[test]
-    fn ctrl_number_keys_map_to_columns() {
-        assert_eq!(column_key(Key::Num1), Some(0));
-        assert_eq!(column_key(Key::Num9), Some(8));
-        assert_eq!(column_key(Key::Num0), None); // Ctrl+0 is egui's zoom reset
-        assert_eq!(column_key(Key::A), None);
+    fn leader_number_jumps_to_column() {
+        let mut a = wide_app();
+        keys(&mut a, "jj 3");
+        assert_eq!(a.sel, (3, 2)); // row kept, third column
+        keys(&mut a, " 9");
+        assert_eq!(a.sel, (3, 5)); // past the end: last column
+        keys(&mut a, " 1");
+        assert_eq!(a.sel, (3, 0));
+        assert!(a.vim_pending.is_none());
     }
+
+    #[test]
+    fn leader_then_other_key_does_nothing() {
+        let mut a = wide_app();
+        keys(&mut a, " j");
+        assert_eq!(a.sel, (1, 0)); // j was swallowed by the leader
+        keys(&mut a, " 0");
+        assert_eq!(a.sel, (1, 0));
+        keys(&mut a, "j");
+        assert_eq!(a.sel, (2, 0)); // and normal keys work again after
+    }
+
+    #[test]
+    fn leader_extends_in_visual_and_counts_still_work() {
+        let mut a = wide_app();
+        keys(&mut a, "v 4");
+        assert_eq!(a.range(), (1, 0, 1, 3));
+        keys(&mut a, "v3j");
+        assert_eq!(a.sel, (4, 3));
+    }
+
     #[test]
     fn yank_sets_flash_over_rows() {
         let mut a = app();
