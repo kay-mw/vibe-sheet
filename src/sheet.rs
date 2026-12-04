@@ -118,6 +118,17 @@ impl Sheet {
             .insert(at.min(self.cells.len()), vec![String::new(); self.cols]);
     }
 
+    /// A copy of one row.
+    pub fn row(&self, r: usize) -> Vec<String> {
+        self.cells[r].clone()
+    }
+
+    /// Insert a row with the given contents, padded or trimmed to fit.
+    pub fn insert_row_with(&mut self, at: usize, mut row: Vec<String>) {
+        row.resize(self.cols, String::new());
+        self.cells.insert(at.min(self.cells.len()), row);
+    }
+
     pub fn remove_row(&mut self, at: usize) {
         if at > 0 && at < self.cells.len() {
             self.cells.remove(at);

@@ -33,8 +33,16 @@ enum Op {
 
 struct Editor {
     buf: String,
-    /// First frame: grab focus and put the cursor at the end.
+    /// First frame: grab focus and place the cursor.
     fresh: bool,
+    /// Put the cursor at the start of the text (Vim `I`) instead of the end.
+    cursor_at_start: bool,
+}
+
+/// What Vim's `y`/`d`/`x` put in the register, for `p` to paste back.
+enum Register {
+    Cell(String),
+    Rows(Vec<Vec<String>>),
 }
 
 /// Something that would throw away unsaved changes, waiting for the user to confirm.
@@ -74,8 +82,13 @@ pub struct App {
     redo: Vec<Op>,
     scroll_to_sel: bool,
     flash: Option<(String, f64, bool)>,
-    /// Vim: a `g` was pressed and we are waiting for the second `g` of `gg`.
-    pending_g: bool,
+    /// Vim: first key of a two-key command (`g`, `d`, `y`) waiting for its second.
+    vim_pending: Option<char>,
+    /// Vim: count typed before a command, e.g. the 5 in `5j`. 0 = none.
+    vim_count: usize,
+    register: Option<Register>,
+    /// Text a Vim command wants on the system clipboard (needs the egui context).
+    clipboard_out: Option<String>,
     pending: Option<Pending>,
     allow_close: bool,
     last_title: String,
@@ -95,7 +108,20 @@ impl App {
             }
         });
 
-        let mut app = Self {
+        let mut app = Self::blank();
+        if let Some(p) = path {
+            if p.exists() {
+                app.open(p);
+            } else {
+                // `vibe-sheet new.csv` starts a blank sheet that saves to new.csv.
+                app.path = Some(p);
+            }
+        }
+        app
+    }
+
+    fn blank() -> Self {
+        Self {
             sheet: Sheet::new_blank(),
             path: None,
             dirty: false,
@@ -109,20 +135,14 @@ impl App {
             redo: Vec::new(),
             scroll_to_sel: false,
             flash: None,
-            pending_g: false,
+            vim_pending: None,
+            vim_count: 0,
+            register: None,
+            clipboard_out: None,
             pending: None,
             allow_close: false,
             last_title: String::new(),
-        };
-        if let Some(p) = path {
-            if p.exists() {
-                app.open(p);
-            } else {
-                // `vibe-sheet new.csv` starts a blank sheet that saves to new.csv.
-                app.path = Some(p);
-            }
         }
-        app
     }
 
     // ---------------------------------------------------------------- files
@@ -271,22 +291,136 @@ impl App {
     /// A Vim normal-mode keystroke. Unknown keys do nothing, so stray typing
     /// never edits a cell.
     fn vim_command(&mut self, ch: char) {
-        let after_g = std::mem::take(&mut self.pending_g);
+        // Counts: `5j`, `3dd`. A leading 0 is the "first column" command instead.
+        if let Some(d) = ch.to_digit(10)
+            && (d != 0 || self.vim_count > 0)
+        {
+            self.vim_count = (self.vim_count * 10 + d as usize).min(99_999);
+            return;
+        }
+        let explicit_count = self.vim_count;
+        let n = std::mem::take(&mut self.vim_count).max(1);
+        let pending = self.vim_pending.take();
         let (rows, cols) = (self.sheet.rows() as isize, self.sheet.cols() as isize);
         let (r, c) = (self.sel.0 as isize, self.sel.1 as isize);
-        match ch {
-            'h' => self.move_sel(0, -1, false),
-            'j' => self.move_sel(1, 0, false),
-            'k' => self.move_sel(-1, 0, false),
-            'l' => self.move_sel(0, 1, false),
-            'g' if after_g => self.move_sel(-r, 0, false), // gg: first line (the header)
-            'g' => self.pending_g = true,
-            'G' => self.move_sel(rows, 0, false),
-            '0' | '^' => self.move_sel(0, -c, false),
-            '$' => self.move_sel(0, cols, false),
-            'i' => self.start_edit(None),
-            'u' => self.undo(),
+        let ni = n as isize;
+
+        match (pending, ch) {
+            (Some('g'), 'g') => {
+                // gg: first line (the header), or line N with a count.
+                let target = if explicit_count > 0 { n as isize } else { 0 };
+                self.move_sel(target - r, 0, false);
+            }
+            (Some('d'), 'd') => self.vim_delete_rows(n),
+            (Some('y'), 'y') => self.vim_yank_rows(n),
+            // Any other pending combination is cancelled by this key.
+            (Some(_), _) => {}
+
+            (None, 'g' | 'd' | 'y') => {
+                self.vim_pending = Some(ch);
+                self.vim_count = explicit_count; // keep the count for `3dd`
+            }
+            (None, 'h') => self.move_sel(0, -ni, false),
+            (None, 'j') => self.move_sel(ni, 0, false),
+            (None, 'k') => self.move_sel(-ni, 0, false),
+            (None, 'l') => self.move_sel(0, ni, false),
+            (None, 'G') => {
+                // G: last line, or line N with a count.
+                let target = if explicit_count > 0 { n as isize } else { rows };
+                self.move_sel(target - r, 0, false);
+            }
+            (None, '0' | '^') => self.move_sel(0, -c, false),
+            (None, '$') => self.move_sel(0, cols, false),
+            (None, 'i' | 'A') => self.start_edit(None),
+            (None, 'I') => {
+                self.start_edit(None);
+                if let Some(ed) = &mut self.editing {
+                    ed.cursor_at_start = true;
+                }
+            }
+            (None, 'o') => {
+                self.insert_row(self.sel.0 + 1);
+                self.start_edit(None);
+            }
+            (None, 'O') => {
+                self.insert_row(self.sel.0);
+                self.start_edit(None);
+            }
+            (None, 'x') => {
+                if self.is_multi() {
+                    self.clear_range();
+                } else {
+                    let old = self.sheet.get(self.sel.0, self.sel.1).to_owned();
+                    self.register = Some(Register::Cell(old));
+                    self.set_cell(self.sel.0, self.sel.1, String::new());
+                }
+            }
+            (None, 'p') => self.vim_put(true),
+            (None, 'P') => self.vim_put(false),
+            (None, 'u') => {
+                for _ in 0..n {
+                    self.undo();
+                }
+            }
             _ => {}
+        }
+    }
+
+    /// `yy`: copy `n` rows into the register (and the system clipboard).
+    fn vim_yank_rows(&mut self, n: usize) {
+        let r0 = self.sel.0;
+        let r1 = (r0 + n).min(self.sheet.rows());
+        let rows: Vec<_> = (r0..r1).map(|r| self.sheet.row(r)).collect();
+        let tsv = rows
+            .iter()
+            .map(|row| row.join("\t").replace(['\n', '\r'], " "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.clipboard_out = Some(tsv);
+        let count = rows.len();
+        self.register = Some(Register::Rows(rows));
+        self.flash(
+            format!("Yanked {count} row{}", if count == 1 { "" } else { "s" }),
+            true,
+        );
+    }
+
+    /// `dd`: delete `n` rows, keeping them in the register for `p`.
+    fn vim_delete_rows(&mut self, n: usize) {
+        if self.sel.0 == 0 {
+            self.flash("The header row can't be deleted".into(), false);
+            return;
+        }
+        let r0 = self.sel.0;
+        let r1 = (r0 + n).min(self.sheet.rows());
+        self.register = Some(Register::Rows(
+            (r0..r1).map(|r| self.sheet.row(r)).collect(),
+        ));
+        self.checkpoint();
+        for r in (r0..r1).rev() {
+            self.sheet.remove_row(r);
+        }
+        self.select((r0, self.sel.1));
+        self.clamp_sel();
+    }
+
+    /// `p` / `P`: paste rows below / above, or a cell's value into this cell.
+    fn vim_put(&mut self, below: bool) {
+        match &self.register {
+            None => {}
+            Some(Register::Cell(value)) => {
+                let value = value.clone();
+                self.set_cell(self.sel.0, self.sel.1, value);
+            }
+            Some(Register::Rows(rows)) => {
+                let rows = rows.clone();
+                let at = if below { self.sel.0 + 1 } else { self.sel.0 }.max(1);
+                self.checkpoint();
+                for (i, row) in rows.into_iter().enumerate() {
+                    self.sheet.insert_row_with(at + i, row);
+                }
+                self.select((at, self.sel.1));
+            }
         }
     }
 
@@ -497,7 +631,11 @@ impl App {
     fn start_edit(&mut self, initial: Option<String>) {
         self.anchor = self.sel;
         let buf = initial.unwrap_or_else(|| self.sheet.get(self.sel.0, self.sel.1).to_owned());
-        self.editing = Some(Editor { buf, fresh: true });
+        self.editing = Some(Editor {
+            buf,
+            fresh: true,
+            cursor_at_start: false,
+        });
     }
 
     fn commit_edit(&mut self) {
@@ -612,7 +750,11 @@ impl App {
                         Key::End if jump => self.move_sel(rows, cols, ext),
                         Key::Home => self.move_sel(0, -c, ext),
                         Key::End => self.move_sel(0, cols, ext),
-                        Key::Escape => self.anchor = self.sel,
+                        Key::Escape => {
+                            self.anchor = self.sel;
+                            self.vim_pending = None;
+                            self.vim_count = 0;
+                        }
                         // Vim-style half-page scrolling and redo.
                         Key::D if modifiers.ctrl => self.move_sel(page_rows / 2, 0, false),
                         Key::U if modifiers.ctrl => self.move_sel(-page_rows / 2, 0, false),
@@ -642,6 +784,9 @@ impl App {
             }
         }
         ctx.input_mut(|i| i.events = leftover);
+        if let Some(text) = self.clipboard_out.take() {
+            ctx.copy_text(text);
+        }
     }
 
     // ---------------------------------------------------------------- ui
@@ -764,6 +909,18 @@ impl App {
             ui.painter()
                 .galley(rect.center() - galley.size() / 2.0, galley, t::BLACK0);
             ui.add_space(6.0);
+            // Half-typed command, like Vim's showcmd: `3d`, `g`.
+            let mut showcmd = String::new();
+            if self.vim_count > 0 {
+                showcmd += &self.vim_count.to_string();
+            }
+            if let Some(p) = self.vim_pending {
+                showcmd.push(p);
+            }
+            if !showcmd.is_empty() {
+                ui.label(egui::RichText::new(showcmd).monospace().color(t::YELLOW));
+                ui.separator();
+            }
             let cell_ref = |(r, c): Cell| {
                 if r == 0 {
                     format!("{} header", col_name(c))
@@ -1241,7 +1398,12 @@ impl App {
                     if ed.fresh {
                         let mut state =
                             egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-                        let end = egui::text::CCursor::new(ed.buf.chars().count());
+                        let at = if ed.cursor_at_start {
+                            0
+                        } else {
+                            ed.buf.chars().count()
+                        };
+                        let end = egui::text::CCursor::new(at);
                         state
                             .cursor
                             .set_char_range(Some(egui::text::CCursorRange::one(end)));
@@ -1443,4 +1605,119 @@ fn divider(ui: &mut egui::Ui, h: f32) {
         rect.y_range(),
         Stroke::new(1.0, t::BAR_LINE),
     );
+}
+
+#[cfg(test)]
+mod vim_tests {
+    use super::*;
+
+    /// A sheet with a header and data rows "1".."5" in column A.
+    fn app() -> App {
+        let mut app = App::blank();
+        let mut cells = vec![vec!["h".to_owned(), "x".to_owned()]];
+        cells.extend((1..=5).map(|i| vec![i.to_string(), String::new()]));
+        app.sheet.restore(cells);
+        app.widths = vec![100.0; 2];
+        app.select((1, 0));
+        app
+    }
+
+    fn keys(app: &mut App, s: &str) {
+        for ch in s.chars() {
+            match &mut app.editing {
+                Some(ed) => ed.buf.push(ch),
+                None => app.vim_command(ch),
+            }
+        }
+    }
+
+    fn col_a(app: &App) -> Vec<String> {
+        (1..app.sheet.rows())
+            .map(|r| app.sheet.get(r, 0).to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn counts_and_jumps() {
+        let mut a = app();
+        keys(&mut a, "3j");
+        assert_eq!(a.sel, (4, 0));
+        keys(&mut a, "gg");
+        assert_eq!(a.sel, (0, 0));
+        keys(&mut a, "G");
+        assert_eq!(a.sel, (5, 0));
+        keys(&mut a, "2G");
+        assert_eq!(a.sel, (2, 0));
+        keys(&mut a, "$");
+        assert_eq!(a.sel, (2, 1));
+        keys(&mut a, "0");
+        assert_eq!(a.sel, (2, 0));
+        keys(&mut a, "10k");
+        assert_eq!(a.sel, (0, 0));
+    }
+
+    #[test]
+    fn dd_then_p_moves_rows() {
+        let mut a = app();
+        keys(&mut a, "j2dd"); // delete rows "2" and "3"
+        assert_eq!(col_a(&a), ["1", "4", "5"]);
+        keys(&mut a, "jp"); // paste below "5"
+        assert_eq!(col_a(&a), ["1", "4", "5", "2", "3"]);
+        keys(&mut a, "u");
+        assert_eq!(col_a(&a), ["1", "4", "5"]);
+        keys(&mut a, "u");
+        assert_eq!(col_a(&a), ["1", "2", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn dd_refuses_header() {
+        let mut a = app();
+        keys(&mut a, "ggdd");
+        assert_eq!(a.sheet.rows(), 6);
+    }
+
+    #[test]
+    fn yy_and_capital_p_duplicate_above() {
+        let mut a = app();
+        keys(&mut a, "yyP");
+        assert_eq!(col_a(&a), ["1", "1", "2", "3", "4", "5"]);
+        assert!(a.clipboard_out.is_some());
+    }
+
+    #[test]
+    fn x_then_p_moves_a_cell() {
+        let mut a = app();
+        keys(&mut a, "xjp");
+        assert_eq!(col_a(&a), ["", "1", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn o_opens_row_and_types() {
+        let mut a = app();
+        keys(&mut a, "ohey");
+        a.commit_edit();
+        assert_eq!(col_a(&a), ["1", "hey", "2", "3", "4", "5"]);
+        keys(&mut a, "Ofirst");
+        a.commit_edit();
+        assert_eq!(col_a(&a), ["1", "first", "hey", "2", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn insert_variants_place_cursor() {
+        let mut a = app();
+        keys(&mut a, "I");
+        assert!(a.editing.as_ref().unwrap().cursor_at_start);
+        a.editing = None;
+        keys(&mut a, "A");
+        assert!(!a.editing.as_ref().unwrap().cursor_at_start);
+    }
+
+    #[test]
+    fn unknown_keys_do_nothing() {
+        let mut a = app();
+        let before = a.sheet.snapshot();
+        keys(&mut a, "qwezv");
+        assert_eq!(a.sheet.snapshot(), before);
+        assert!(a.editing.is_none());
+    }
 }
