@@ -30,6 +30,7 @@ pub const ORANGE: Color32 = hex(0xb6927b);
 pub const RED: Color32 = hex(0xc4746e);
 pub const GREEN: Color32 = hex(0x87a987);
 pub const BLUE: Color32 = hex(0x8ba4b0);
+pub const VIOLET: Color32 = hex(0x8992a7);
 pub const WAVE_BLUE: Color32 = hex(0x2d4f67);
 
 // Roles used by the grid.

@@ -61,10 +61,22 @@ fn cell_matches(cell: &str, query: &str, query_lower: &str) -> bool {
     }
 }
 
+/// Vim visual mode.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Visual {
+    Off,
+    /// `v`: a rectangle of cells.
+    Cells,
+    /// `V`: whole rows.
+    Rows,
+}
+
 /// What Vim's `y`/`d`/`x` put in the register, for `p` to paste back.
 enum Register {
     Cell(String),
     Rows(Vec<Vec<String>>),
+    /// A rectangle of cells from visual-mode `y`/`d`.
+    Block(Vec<Vec<String>>),
 }
 
 /// Something that would throw away unsaved changes, waiting for the user to confirm.
@@ -106,6 +118,7 @@ pub struct App {
     flash: Option<(String, f64, bool)>,
     /// Vim: first key of a two-key command (`g`, `d`, `y`) waiting for its second.
     vim_pending: Option<char>,
+    visual: Visual,
     /// Vim: count typed before a command, e.g. the 5 in `5j`. 0 = none.
     vim_count: usize,
     register: Option<Register>,
@@ -166,6 +179,7 @@ impl App {
             scroll_to_sel: false,
             flash: None,
             vim_pending: None,
+            visual: Visual::Off,
             vim_count: 0,
             register: None,
             clipboard_out: None,
@@ -281,23 +295,50 @@ impl App {
 
     /// Selected range as (top, left, bottom, right), inclusive.
     fn range(&self) -> (usize, usize, usize, usize) {
+        let (r0, r1) = (self.sel.0.min(self.anchor.0), self.sel.0.max(self.anchor.0));
+        if self.visual == Visual::Rows {
+            // `V` always covers whole rows.
+            return (r0, 0, r1, self.sheet.cols() - 1);
+        }
         (
-            self.sel.0.min(self.anchor.0),
+            r0,
             self.sel.1.min(self.anchor.1),
-            self.sel.0.max(self.anchor.0),
+            r1,
             self.sel.1.max(self.anchor.1),
         )
     }
 
     fn is_multi(&self) -> bool {
-        self.sel != self.anchor
+        let (r0, c0, r1, c1) = self.range();
+        r0 != r1 || c0 != c1
     }
 
-    /// Select a single cell.
+    /// Select a single cell (leaving visual mode).
     fn select(&mut self, cell: Cell) {
         self.sel = cell;
         self.anchor = cell;
+        self.visual = Visual::Off;
         self.scroll_to_sel = true;
+    }
+
+    fn enter_visual(&mut self, mode: Visual) {
+        if self.visual == Visual::Off {
+            self.anchor = self.sel;
+        }
+        self.visual = mode;
+    }
+
+    /// Leave visual mode with the cursor on `cell`.
+    fn exit_visual(&mut self, cell: Cell) {
+        self.select(cell);
+    }
+
+    /// Mouse drags and Shift+arrows make a selection; treat that as visual
+    /// mode so `y`/`d` work on it too.
+    fn sync_visual(&mut self) {
+        if self.visual == Visual::Off && self.sel != self.anchor {
+            self.visual = Visual::Cells;
+        }
     }
 
     fn select_range(&mut self, anchor: Cell, sel: Cell) {
@@ -338,12 +379,43 @@ impl App {
         let (rows, cols) = (self.sheet.rows() as isize, self.sheet.cols() as isize);
         let (r, c) = (self.sel.0 as isize, self.sel.1 as isize);
         let ni = n as isize;
+        // In visual mode, motions extend the selection instead of moving it.
+        let ext = self.visual != Visual::Off;
+
+        if ext && pending.is_none() {
+            match ch {
+                'v' | 'V' => {
+                    let mode = if ch == 'v' {
+                        Visual::Cells
+                    } else {
+                        Visual::Rows
+                    };
+                    if self.visual == mode {
+                        self.exit_visual(self.sel);
+                    } else {
+                        self.visual = mode;
+                    }
+                    return;
+                }
+                'y' => return self.visual_yank(),
+                'd' | 'x' => return self.visual_delete(),
+                'o' => {
+                    // Jump to the other corner of the selection.
+                    std::mem::swap(&mut self.sel, &mut self.anchor);
+                    self.scroll_to_sel = true;
+                    return;
+                }
+                // Only motions and search work in visual mode.
+                'h' | 'j' | 'k' | 'l' | 'g' | 'G' | '0' | '^' | '$' | 'n' | 'N' | '/' | '?' => {}
+                _ => return,
+            }
+        }
 
         match (pending, ch) {
             (Some('g'), 'g') => {
                 // gg: first line (the header), or line N with a count.
                 let target = if explicit_count > 0 { n as isize } else { 0 };
-                self.move_sel(target - r, 0, false);
+                self.move_sel(target - r, 0, ext);
             }
             (Some('d'), 'd') => self.vim_delete_rows(n),
             (Some('y'), 'y') => self.vim_yank_rows(n),
@@ -354,17 +426,17 @@ impl App {
                 self.vim_pending = Some(ch);
                 self.vim_count = explicit_count; // keep the count for `3dd`
             }
-            (None, 'h') => self.move_sel(0, -ni, false),
-            (None, 'j') => self.move_sel(ni, 0, false),
-            (None, 'k') => self.move_sel(-ni, 0, false),
-            (None, 'l') => self.move_sel(0, ni, false),
+            (None, 'h') => self.move_sel(0, -ni, ext),
+            (None, 'j') => self.move_sel(ni, 0, ext),
+            (None, 'k') => self.move_sel(-ni, 0, ext),
+            (None, 'l') => self.move_sel(0, ni, ext),
             (None, 'G') => {
                 // G: last line, or line N with a count.
                 let target = if explicit_count > 0 { n as isize } else { rows };
-                self.move_sel(target - r, 0, false);
+                self.move_sel(target - r, 0, ext);
             }
-            (None, '0' | '^') => self.move_sel(0, -c, false),
-            (None, '$') => self.move_sel(0, cols, false),
+            (None, '0' | '^') => self.move_sel(0, -c, ext),
+            (None, '$') => self.move_sel(0, cols, ext),
             (None, 'i' | 'A') => self.start_edit(None),
             (None, 'I') => {
                 self.start_edit(None);
@@ -404,13 +476,20 @@ impl App {
                 if let Some((query, forward)) = self.last_search.clone() {
                     let forward = forward == (ch == 'n');
                     self.hl_search = true;
+                    let (anchor, visual) = (self.anchor, self.visual);
                     for _ in 0..n {
                         if !self.jump_to_match(&query, forward, self.sel, true) {
                             break;
                         }
                     }
+                    if ext {
+                        // In visual mode the jump extends the selection.
+                        (self.anchor, self.visual) = (anchor, visual);
+                    }
                 }
             }
+            (None, 'v') => self.enter_visual(Visual::Cells),
+            (None, 'V') => self.enter_visual(Visual::Rows),
             (None, 'p') => self.vim_put(true),
             (None, 'P') => self.vim_put(false),
             (None, 'u') => {
@@ -563,10 +642,74 @@ impl App {
         self.clamp_sel();
     }
 
-    /// `p` / `P`: paste rows below / above, or a cell's value into this cell.
+    /// Visual `y`: copy the selection, then back to normal mode at its top-left.
+    fn visual_yank(&mut self) {
+        let (r0, c0, r1, c1) = self.range();
+        self.clipboard_out = Some(self.range_as_tsv());
+        self.yank_flash = Some((r0, c0, r1, c1, f64::NAN));
+        let rows: Vec<Vec<String>> = (r0..=r1)
+            .map(|r| (c0..=c1).map(|c| self.sheet.get(r, c).to_owned()).collect())
+            .collect();
+        let n = rows.len();
+        let msg = if self.visual == Visual::Rows {
+            self.register = Some(Register::Rows(rows));
+            format!("Yanked {n} row{}", if n == 1 { "" } else { "s" })
+        } else {
+            let cells = n * (c1 - c0 + 1);
+            self.register = Some(Register::Block(rows));
+            format!("Yanked {cells} cell{}", if cells == 1 { "" } else { "s" })
+        };
+        self.flash(msg, true);
+        self.exit_visual((r0, c0));
+    }
+
+    /// Visual `d`/`x`: `v` clears the cells, `V` deletes the rows. Either way
+    /// the contents go in the register for `p`.
+    fn visual_delete(&mut self) {
+        let (r0, c0, r1, c1) = self.range();
+        if self.visual == Visual::Rows {
+            if r1 == 0 {
+                self.flash("The header row can't be deleted".into(), false);
+                return;
+            }
+            let r0 = r0.max(1);
+            self.register = Some(Register::Rows(
+                (r0..=r1).map(|r| self.sheet.row(r)).collect(),
+            ));
+            self.checkpoint();
+            for r in (r0..=r1).rev() {
+                self.sheet.remove_row(r);
+            }
+            self.exit_visual((r0, self.sel.1));
+            self.clamp_sel();
+        } else {
+            self.register = Some(Register::Block(
+                (r0..=r1)
+                    .map(|r| (c0..=c1).map(|c| self.sheet.get(r, c).to_owned()).collect())
+                    .collect(),
+            ));
+            self.clear_range();
+            self.exit_visual((r0, c0));
+        }
+    }
+
+    /// `p` / `P`: paste rows below / above, a block at the cursor, or a
+    /// cell's value into this cell.
     fn vim_put(&mut self, below: bool) {
         match &self.register {
             None => {}
+            Some(Register::Block(block)) => {
+                let block = block.clone();
+                let (r0, c0) = self.sel;
+                self.checkpoint();
+                for (dr, row) in block.iter().enumerate() {
+                    for (dc, value) in row.iter().enumerate() {
+                        self.sheet.ensure(r0 + dr, c0 + dc);
+                        self.sheet.set(r0 + dr, c0 + dc, value.clone());
+                    }
+                }
+                self.widths.resize(self.sheet.cols(), 140.0);
+            }
             Some(Register::Cell(value)) => {
                 let value = value.clone();
                 self.set_cell(self.sel.0, self.sel.1, value);
@@ -788,6 +931,7 @@ impl App {
     // ---------------------------------------------------------------- editing
 
     fn start_edit(&mut self, initial: Option<String>) {
+        self.visual = Visual::Off;
         self.anchor = self.sel;
         let buf = initial.unwrap_or_else(|| self.sheet.get(self.sel.0, self.sel.1).to_owned());
         self.editing = Some(Editor {
@@ -906,7 +1050,7 @@ impl App {
                     ..
                 } => {
                     let jump = modifiers.command;
-                    let ext = modifiers.shift;
+                    let ext = modifiers.shift || self.visual != Visual::Off;
                     let (r, c) = (self.sel.0 as isize, self.sel.1 as isize);
                     match key {
                         Key::ArrowUp => self.move_sel(if jump { -r } else { -1 }, 0, ext),
@@ -926,10 +1070,11 @@ impl App {
                             self.vim_pending = None;
                             self.vim_count = 0;
                             self.hl_search = false; // like :noh
+                            self.visual = Visual::Off;
                         }
                         // Vim-style half-page scrolling and redo.
-                        Key::D if modifiers.ctrl => self.move_sel(page_rows / 2, 0, false),
-                        Key::U if modifiers.ctrl => self.move_sel(-page_rows / 2, 0, false),
+                        Key::D if modifiers.ctrl => self.move_sel(page_rows / 2, 0, ext),
+                        Key::U if modifiers.ctrl => self.move_sel(-page_rows / 2, 0, ext),
                         Key::R if modifiers.ctrl => self.redo(),
                         Key::Enter | Key::F2 => self.start_edit(None),
                         Key::Delete | Key::Backspace => self.clear_range(),
@@ -1078,7 +1223,11 @@ impl App {
             } else if self.editing.is_some() {
                 ("INSERT", t::GREEN)
             } else {
-                ("NORMAL", t::BLUE)
+                match self.visual {
+                    Visual::Cells => ("VISUAL", t::VIOLET),
+                    Visual::Rows => ("V-LINE", t::VIOLET),
+                    Visual::Off => ("NORMAL", t::BLUE),
+                }
             };
             let font = FontId::new(FONT_SIZE - 1.0, crate::fonts::bold());
             let galley = ui.painter().layout_no_wrap(mode.into(), font, t::BLACK0);
@@ -1206,7 +1355,7 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(4.0);
                 const HINT: &str =
-                    "i insert · Esc normal · hjkl move · / search · u undo · right-click for more";
+                    "i insert · v visual · hjkl move · / search · u undo · right-click for more";
                 // Only show the hint if it fits next to everything else.
                 let width = ui.fonts_mut(|f| {
                     f.layout_no_wrap(HINT.into(), FontId::proportional(FONT_SIZE), t::DIM)
@@ -1566,6 +1715,7 @@ impl App {
                         self.anchor = (a, cols - 1);
                         self.sel = (h.r, 0);
                         self.dragging = primary_pressed.then_some(Drag::Rows);
+                        self.visual = Visual::Rows;
                     } else if shift && primary_pressed {
                         self.sel = cell;
                         self.dragging = Some(Drag::Cells);
@@ -1573,6 +1723,7 @@ impl App {
                         self.sel = cell;
                         self.anchor = cell;
                         self.dragging = primary_pressed.then_some(Drag::Cells);
+                        self.visual = Visual::Off;
                     }
                 }
 
@@ -1959,6 +2110,7 @@ impl eframe::App for App {
         if self.pending.is_none() {
             let page_rows = (ctx.content_rect().height() / ROW_H) as isize - 3;
             self.handle_keys(&ctx, page_rows.max(1));
+            self.sync_visual();
             // Nothing but the cell editor / search line should ever hold keyboard focus.
             if self.editing.is_none()
                 && self.search.is_none()
@@ -1986,6 +2138,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.grid(ui));
+        self.sync_visual();
 
         self.confirm_dialog(&ctx);
 
@@ -2192,6 +2345,73 @@ mod vim_tests {
         assert_eq!(match_spans("café", "é", "é"), [(3, 5)]);
         assert!(match_spans("abc", "", "").is_empty());
     }
+    #[test]
+    fn visual_yank_block_and_put() {
+        let mut a = app();
+        a.sheet.set(1, 1, "b1".into());
+        a.sheet.set(2, 1, "b2".into());
+        keys(&mut a, "vljy");
+        assert_eq!(a.visual, Visual::Off);
+        assert_eq!(a.sel, (1, 0)); // back at the top-left
+        assert!(a.yank_flash.is_some());
+        keys(&mut a, "3jp"); // paste the 2x2 block at row 4
+        assert_eq!(col_a(&a), ["1", "2", "3", "1", "2"]);
+        assert_eq!(a.sheet.get(4, 1), "b1");
+        assert_eq!(a.sheet.get(5, 1), "b2");
+    }
+
+    #[test]
+    fn visual_line_delete_and_put() {
+        let mut a = app();
+        keys(&mut a, "jVjd"); // rows "2" and "3"
+        assert_eq!(col_a(&a), ["1", "4", "5"]);
+        assert_eq!(a.visual, Visual::Off);
+        keys(&mut a, "P");
+        assert_eq!(col_a(&a), ["1", "2", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn visual_cells_delete_clears() {
+        let mut a = app();
+        keys(&mut a, "vjjx");
+        assert_eq!(col_a(&a), ["", "", "", "4", "5"]);
+        keys(&mut a, "u");
+        assert_eq!(col_a(&a), ["1", "2", "3", "4", "5"]);
+    }
+
+    #[test]
+    fn visual_o_swaps_and_v_toggles() {
+        let mut a = app();
+        keys(&mut a, "vjl");
+        assert_eq!((a.anchor, a.sel), ((1, 0), (2, 1)));
+        keys(&mut a, "o");
+        assert_eq!((a.anchor, a.sel), ((2, 1), (1, 0)));
+        keys(&mut a, "V");
+        assert_eq!(a.visual, Visual::Rows);
+        assert_eq!(a.range(), (1, 0, 2, 1));
+        keys(&mut a, "V");
+        assert_eq!(a.visual, Visual::Off);
+        assert!(!a.is_multi());
+    }
+
+    #[test]
+    fn visual_ignores_editing_keys() {
+        let mut a = app();
+        keys(&mut a, "vjio");
+        assert!(a.editing.is_none());
+        assert_eq!(a.sheet.rows(), 6);
+    }
+
+    #[test]
+    fn mouse_selection_becomes_visual() {
+        let mut a = app();
+        a.sel = (3, 1);
+        a.sync_visual();
+        assert_eq!(a.visual, Visual::Cells);
+        keys(&mut a, "y");
+        assert!(matches!(a.register, Some(Register::Block(ref b)) if b.len() == 3));
+    }
+
     #[test]
     fn yank_sets_flash_over_rows() {
         let mut a = app();
