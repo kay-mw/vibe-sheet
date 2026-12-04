@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{self, Align2, Color32, FontId, Id, Key, Rect, Sense, Stroke, pos2, vec2};
+use eframe::egui::{self, Align2, FontId, Id, Key, Rect, Sense, Stroke, pos2, vec2};
 
 use super::{App, Cell, FONT_SIZE, Op, Pending, Visual, divider};
 use crate::sheet::Sheet;
@@ -408,20 +408,18 @@ impl App {
                 if x.hovered() {
                     ui.painter().rect_filled(x_rect, 3.0, t::BLACK6);
                 }
-                let (glyph, glyph_color) = if show_x {
-                    ("×", t::BAR_HINT)
+                if show_x {
+                    ui.painter().text(
+                        x_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "×",
+                        FontId::proportional(FONT_SIZE - 1.0),
+                        t::BAR_HINT,
+                    );
                 } else if dirty {
-                    ("●", t::ACCENT)
-                } else {
-                    ("", Color32::TRANSPARENT)
-                };
-                ui.painter().text(
-                    x_rect.center(),
-                    Align2::CENTER_CENTER,
-                    glyph,
-                    FontId::proportional(FONT_SIZE - 1.0),
-                    glyph_color,
-                );
+                    // Drawn, not a "●" character: the UI font doesn't have one.
+                    ui.painter().circle_filled(x_rect.center(), 3.5, t::ACCENT);
+                }
                 if x.clicked() {
                     close = Some(i);
                 } else if resp.clicked() || resp.middle_clicked() {
