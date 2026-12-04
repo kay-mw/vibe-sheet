@@ -128,6 +128,10 @@ pub struct App {
     /// Vim: first key of a two-key command (`g`, `d`, `y`) waiting for its second.
     vim_pending: Option<char>,
     visual: Visual,
+    /// Space is physically held down this frame (hold-Space leader use).
+    space_down: bool,
+    /// A leader command ran while Space was held; releasing Space ends it.
+    leader_used: bool,
     /// Vim: count typed before a command, e.g. the 5 in `5j`. 0 = none.
     vim_count: usize,
     register: Option<Register>,
@@ -189,6 +193,8 @@ impl App {
             flash: None,
             vim_pending: None,
             visual: Visual::Off,
+            space_down: false,
+            leader_used: false,
             vim_count: 0,
             register: None,
             clipboard_out: None,
@@ -337,6 +343,14 @@ impl App {
         self.visual = mode;
     }
 
+    /// Space was let go. If it was held for leader commands, leader mode ends;
+    /// if it was just tapped, the leader keeps waiting for its next key.
+    fn leader_released(&mut self) {
+        if std::mem::take(&mut self.leader_used) && self.vim_pending == Some(LEADER) {
+            self.vim_pending = None;
+        }
+    }
+
     /// Leave visual mode with the cursor on `cell`.
     fn exit_visual(&mut self, cell: Cell) {
         self.select(cell);
@@ -377,13 +391,22 @@ impl App {
     fn vim_command(&mut self, ch: char) {
         // Leader (Space) commands. Space+1…9: jump to that column, keeping the row.
         if self.vim_pending == Some(LEADER) {
-            self.vim_pending = None;
+            if ch == LEADER {
+                // Key repeat from holding Space: still waiting.
+                return;
+            }
             self.vim_count = 0;
             if let Some(d) = ch.to_digit(10).filter(|&d| d >= 1) {
                 let col = (d as usize - 1).min(self.sheet.cols() - 1);
                 let ext = self.visual != Visual::Off;
                 self.move_sel(0, col as isize - self.sel.1 as isize, ext);
+                if self.space_down {
+                    // Space is held: stay in leader mode for more digits.
+                    self.leader_used = true;
+                    return;
+                }
             }
+            self.vim_pending = None;
             return;
         }
         if ch == LEADER {
@@ -1127,6 +1150,7 @@ impl App {
         }
 
         let (rows, cols) = (self.sheet.rows() as isize, self.sheet.cols() as isize);
+        self.space_down = ctx.input(|i| i.key_down(Key::Space));
         let events = ctx.input_mut(|i| std::mem::take(&mut i.events));
         let mut leftover = Vec::new();
         for ev in events {
@@ -1205,6 +1229,14 @@ impl App {
                     self.clear_range();
                 }
                 egui::Event::Paste(text) => self.paste(text),
+                egui::Event::Key {
+                    key: Key::Space,
+                    pressed: false,
+                    ..
+                } => {
+                    self.leader_released();
+                    leftover.push(ev);
+                }
                 _ => leftover.push(ev),
             }
         }
@@ -2539,6 +2571,32 @@ mod vim_tests {
         assert!(a.vim_pending.is_none());
     }
 
+    #[test]
+    fn holding_space_jumps_repeatedly() {
+        let mut a = wide_app();
+        keys(&mut a, "   "); // Space plus key repeats
+        assert_eq!(a.vim_pending, Some(LEADER));
+        a.space_down = true;
+        keys(&mut a, "3  5 ");
+        assert_eq!(a.sel, (1, 4));
+        keys(&mut a, "2");
+        assert_eq!(a.sel, (1, 1));
+        a.space_down = false;
+        a.leader_released();
+        assert!(a.vim_pending.is_none());
+        keys(&mut a, "j");
+        assert_eq!(a.sel, (2, 1)); // next key works normally
+    }
+
+    #[test]
+    fn tapping_space_still_waits_after_release() {
+        let mut a = wide_app();
+        keys(&mut a, " ");
+        a.leader_released(); // tap: released before any digit
+        keys(&mut a, "4");
+        assert_eq!(a.sel, (1, 3));
+        assert!(a.vim_pending.is_none());
+    }
     #[test]
     fn leader_then_other_key_does_nothing() {
         let mut a = wide_app();
