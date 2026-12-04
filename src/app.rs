@@ -1076,6 +1076,11 @@ impl App {
                         Key::D if modifiers.ctrl => self.move_sel(page_rows / 2, 0, ext),
                         Key::U if modifiers.ctrl => self.move_sel(-page_rows / 2, 0, ext),
                         Key::R if modifiers.ctrl => self.redo(),
+                        // Ctrl+1…9: jump to that column, keeping the row.
+                        k if modifiers.ctrl && column_key(*k).is_some() => {
+                            let col = column_key(*k).unwrap().min(self.sheet.cols() - 1);
+                            self.move_sel(0, col as isize - c, ext);
+                        }
                         Key::Enter | Key::F2 => self.start_edit(None),
                         Key::Delete | Key::Backspace => self.clear_range(),
                         _ => leftover.push(ev),
@@ -2164,6 +2169,22 @@ fn divider(ui: &mut egui::Ui, h: f32) {
     );
 }
 
+/// Ctrl+1…9 column shortcuts: the 0-based column for a number key.
+fn column_key(key: Key) -> Option<usize> {
+    const KEYS: [Key; 9] = [
+        Key::Num1,
+        Key::Num2,
+        Key::Num3,
+        Key::Num4,
+        Key::Num5,
+        Key::Num6,
+        Key::Num7,
+        Key::Num8,
+        Key::Num9,
+    ];
+    KEYS.iter().position(|&k| k == key)
+}
+
 #[cfg(test)]
 mod vim_tests {
     use super::*;
@@ -2412,6 +2433,13 @@ mod vim_tests {
         assert!(matches!(a.register, Some(Register::Block(ref b)) if b.len() == 3));
     }
 
+    #[test]
+    fn ctrl_number_keys_map_to_columns() {
+        assert_eq!(column_key(Key::Num1), Some(0));
+        assert_eq!(column_key(Key::Num9), Some(8));
+        assert_eq!(column_key(Key::Num0), None); // Ctrl+0 is egui's zoom reset
+        assert_eq!(column_key(Key::A), None);
+    }
     #[test]
     fn yank_sets_flash_over_rows() {
         let mut a = app();
