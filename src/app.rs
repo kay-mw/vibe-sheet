@@ -80,6 +80,12 @@ enum Register {
     Rows(Vec<Vec<String>>),
     /// A rectangle of cells from visual-mode `y`/`d`.
     Block(Vec<Vec<String>>),
+    /// Whole columns (top to bottom, header included) from `dc`/`yc`, with
+    /// their widths so a moved column keeps its size.
+    Cols {
+        cols: Vec<Vec<String>>,
+        widths: Vec<f32>,
+    },
 }
 
 /// Something that would throw away unsaved changes, waiting for the user to confirm.
@@ -438,6 +444,8 @@ impl App {
             }
             (Some('d'), 'd') => self.vim_delete_rows(n),
             (Some('y'), 'y') => self.vim_yank_rows(n),
+            (Some('d'), 'c') => self.vim_delete_cols(n),
+            (Some('y'), 'c') => self.vim_yank_cols(n),
             // Any other pending combination is cancelled by this key.
             (Some(_), _) => {}
 
@@ -650,6 +658,61 @@ impl App {
         );
     }
 
+    /// Columns `sel.1 .. sel.1+n` (clamped) as a register, top to bottom.
+    fn cols_register(&self, n: usize) -> (usize, usize, Register) {
+        let c0 = self.sel.1;
+        let c1 = (c0 + n).min(self.sheet.cols());
+        let cols = (c0..c1)
+            .map(|c| {
+                (0..self.sheet.rows())
+                    .map(|r| self.sheet.get(r, c).to_owned())
+                    .collect()
+            })
+            .collect();
+        let widths = self.widths[c0..c1].to_vec();
+        (c0, c1, Register::Cols { cols, widths })
+    }
+
+    /// `yc`: copy `n` columns into the register (and the clipboard as TSV).
+    fn vim_yank_cols(&mut self, n: usize) {
+        let (c0, c1, reg) = self.cols_register(n);
+        let last_row = self.sheet.rows() - 1;
+        let tsv = (0..=last_row)
+            .map(|r| {
+                (c0..c1)
+                    .map(|c| self.sheet.get(r, c).replace(['\t', '\n', '\r'], " "))
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.clipboard_out = Some(tsv);
+        self.register = Some(reg);
+        self.yank_flash = Some((0, c0, last_row, c1 - 1, f64::NAN));
+        let count = c1 - c0;
+        self.flash(
+            format!("Yanked {count} column{}", if count == 1 { "" } else { "s" }),
+            true,
+        );
+    }
+
+    /// `dc`: delete `n` columns, keeping them in the register for `p`.
+    fn vim_delete_cols(&mut self, n: usize) {
+        let (c0, c1, reg) = self.cols_register(n);
+        if c1 - c0 >= self.sheet.cols() {
+            self.flash("Can't delete every column".into(), false);
+            return;
+        }
+        self.register = Some(reg);
+        self.checkpoint();
+        for c in (c0..c1).rev() {
+            self.sheet.remove_col(c);
+            self.widths.remove(c);
+        }
+        self.select((self.sel.0, c0));
+        self.clamp_sel();
+    }
+
     /// `dd`: delete `n` rows, keeping them in the register for `p`.
     fn vim_delete_rows(&mut self, n: usize) {
         if self.sel.0 == 0 {
@@ -725,6 +788,20 @@ impl App {
     fn vim_put(&mut self, below: bool) {
         match &self.register {
             None => {}
+            Some(Register::Cols { cols, widths }) => {
+                let (cols, widths) = (cols.clone(), widths.clone());
+                let at = if below { self.sel.1 + 1 } else { self.sel.1 };
+                self.checkpoint();
+                for (i, (col, width)) in cols.into_iter().zip(widths).enumerate() {
+                    self.sheet.insert_col(at + i);
+                    self.widths.insert((at + i).min(self.widths.len()), width);
+                    for (r, value) in col.into_iter().enumerate() {
+                        self.sheet.ensure(r, at + i);
+                        self.sheet.set(r, at + i, value);
+                    }
+                }
+                self.select((self.sel.0, at));
+            }
             Some(Register::Block(block)) => {
                 let block = block.clone();
                 let (r0, c0) = self.sel;
@@ -2495,6 +2572,65 @@ mod vim_tests {
         keys(&mut a, "uu");
         assert_eq!(a.sheet.cols(), 2);
     }
+    /// Header row as a vector, e.g. ["A", "B", "C"].
+    fn headers(a: &App) -> Vec<String> {
+        (0..a.sheet.cols())
+            .map(|c| a.sheet.get(0, c).to_owned())
+            .collect()
+    }
+
+    /// 3 columns with headers A, B, C and one data row a, b, c.
+    fn abc_app() -> App {
+        let mut a = App::blank();
+        a.sheet.restore(vec![
+            vec!["A".into(), "B".into(), "C".into()],
+            vec!["a".into(), "b".into(), "c".into()],
+        ]);
+        a.widths = vec![100.0, 200.0, 300.0];
+        a.select((1, 0));
+        a
+    }
+
+    #[test]
+    fn dc_then_p_moves_a_column() {
+        let mut a = abc_app();
+        keys(&mut a, "dc"); // delete A
+        assert_eq!(headers(&a), ["B", "C"]);
+        assert_eq!(a.widths, [200.0, 300.0]);
+        keys(&mut a, "p"); // paste to the right of B
+        assert_eq!(headers(&a), ["B", "A", "C"]);
+        assert_eq!(a.sheet.get(1, 1), "a");
+        assert_eq!(a.widths, [200.0, 100.0, 300.0]); // width travels with it
+        assert_eq!(a.sel, (1, 1));
+    }
+
+    #[test]
+    fn capital_p_pastes_column_left() {
+        let mut a = abc_app();
+        keys(&mut a, "$dcP"); // delete C, paste left of B
+        assert_eq!(headers(&a), ["A", "C", "B"]);
+    }
+
+    #[test]
+    fn count_dc_and_refuses_all() {
+        let mut a = abc_app();
+        keys(&mut a, "3dc");
+        assert_eq!(a.sheet.cols(), 3); // would delete every column
+        keys(&mut a, "2dc");
+        assert_eq!(headers(&a), ["C"]);
+        keys(&mut a, "u");
+        assert_eq!(headers(&a), ["A", "B", "C"]);
+    }
+
+    #[test]
+    fn yc_then_p_duplicates_a_column() {
+        let mut a = abc_app();
+        keys(&mut a, "lycp");
+        assert_eq!(headers(&a), ["A", "B", "B", "C"]);
+        assert!(a.clipboard_out.as_deref() == Some("B\nb"));
+        assert!(a.yank_flash.is_some());
+    }
+
     #[test]
     fn yank_sets_flash_over_rows() {
         let mut a = app();
