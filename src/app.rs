@@ -1354,7 +1354,8 @@ impl App {
                     for c in first_col..last_col {
                         let text = self.sheet.get(r, c);
                         if !text.is_empty() {
-                            paint_cell_text(&painter, cell_rect(r, c), text, &font);
+                            let hl = hl_query.as_deref().map(|q| (q, hl_lower.as_str()));
+                            paint_cell_text(&painter, cell_rect(r, c), text, &font, hl);
                         }
                     }
                 }
@@ -1777,23 +1778,79 @@ fn fmt_num(x: f64) -> String {
     }
 }
 
-fn paint_cell_text(painter: &egui::Painter, cell: Rect, text: &str, font: &FontId) {
+/// Byte ranges of `query` in `text`, with the same smartcase rule as
+/// [`cell_matches`]. `query_lower` is `query` lowercased.
+fn match_spans(text: &str, query: &str, query_lower: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    if query.chars().any(char::is_uppercase) {
+        return text
+            .match_indices(query)
+            .map(|(i, m)| (i, i + m.len()))
+            .collect();
+    }
+    let lower = text.to_lowercase();
+    // Lowercasing can change byte lengths for a few scripts; then we can't
+    // map positions back, so just skip the in-text highlight (the cell is
+    // still tinted).
+    if lower.len() != text.len() {
+        return Vec::new();
+    }
+    lower
+        .match_indices(query_lower)
+        .map(|(i, m)| (i, i + m.len()))
+        .filter(|&(a, b)| text.is_char_boundary(a) && text.is_char_boundary(b))
+        .collect()
+}
+
+/// Draw a cell's text: first line only, numbers right-aligned, and any
+/// search matches (`hl` = query and its lowercase) boxed behind the text.
+fn paint_cell_text(
+    painter: &egui::Painter,
+    cell: Rect,
+    text: &str,
+    font: &FontId,
+    hl: Option<(&str, &str)>,
+) {
     let inner = cell.shrink2(vec2(PAD_X, 0.0));
     let clip = painter.with_clip_rect(inner.intersect(painter.clip_rect()));
-    // Only show the first line of multi-line cells.
     let first = text.lines().next().unwrap_or("");
     let shown = if first.len() < text.len() {
         format!("{first} …")
     } else {
         first.to_owned()
     };
-    if looks_numeric(text) {
-        let p = pos2(inner.right(), inner.center().y);
-        clip.text(p, Align2::RIGHT_CENTER, shown, font.clone(), t::NUMBER);
+    let color = if looks_numeric(text) {
+        t::NUMBER
     } else {
-        let p = pos2(inner.left(), inner.center().y);
-        clip.text(p, Align2::LEFT_CENTER, shown, font.clone(), t::TEXT);
+        t::TEXT
+    };
+    let galley = painter.layout_no_wrap(shown, font.clone(), color);
+    let size = galley.size();
+    let x0 = if looks_numeric(text) {
+        inner.right() - size.x
+    } else {
+        inner.left()
+    };
+    let origin = pos2(x0, inner.center().y - size.y / 2.0);
+
+    if let Some((query, lower)) = hl {
+        let width = |s: &str| {
+            painter
+                .layout_no_wrap(s.to_owned(), font.clone(), color)
+                .size()
+                .x
+        };
+        for (a, b) in match_spans(first, query, lower) {
+            let span = Rect::from_min_max(
+                pos2(origin.x + width(&first[..a]) - 1.0, origin.y),
+                pos2(origin.x + width(&first[..b]) + 1.0, origin.y + size.y),
+            );
+            clip.rect_filled(span, CornerRadius::same(2), t::MATCH_TEXT);
+        }
     }
+    clip.galley(origin, galley, color);
 }
 
 impl eframe::App for App {
@@ -2053,6 +2110,16 @@ mod vim_tests {
         assert_eq!(a.sel, (1, 0));
     }
 
+    #[test]
+    fn match_spans_follow_smartcase() {
+        assert_eq!(
+            match_spans("Hot Dogs, dogs", "dogs", "dogs"),
+            [(4, 8), (10, 14)]
+        );
+        assert_eq!(match_spans("Hot Dogs, dogs", "Dogs", "dogs"), [(4, 8)]);
+        assert_eq!(match_spans("café", "é", "é"), [(3, 5)]);
+        assert!(match_spans("abc", "", "").is_empty());
+    }
     #[test]
     fn yank_sets_flash_over_rows() {
         let mut a = app();
