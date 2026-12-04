@@ -1445,6 +1445,27 @@ impl App {
                 painter.vline(corner.right(), corner.y_range(), line);
                 painter.hline(corner.x_range(), corner.bottom(), line);
 
+                // Search peek: if the cursor is on a match whose text is cut off,
+                // drop down the full, wrapped text with the matches highlighted.
+                if let Some(q) = hl_query.as_deref()
+                    && !editing
+                    && !multi
+                {
+                    let (r, c) = self.sel;
+                    let text = self.sheet.get(r, c);
+                    let cr = cell_rect(r, c);
+                    let inner_w = cr.width() - 2.0 * PAD_X;
+                    let truncated = text.contains('\n')
+                        || painter
+                            .layout_no_wrap(text.to_owned(), font.clone(), t::TEXT)
+                            .size()
+                            .x
+                            > inner_w;
+                    if truncated && is_match(text) {
+                        paint_peek(&painter, vis, cr, text, &font, q, &hl_lower);
+                    }
+                }
+
                 // --- mouse
                 // Map a point to a cell. With `clamp`, points outside the grid snap
                 // to the nearest edge cell (used while drag-selecting).
@@ -1776,6 +1797,57 @@ fn fmt_num(x: f64) -> String {
         let s = format!("{x:.2}");
         s.trim_end_matches('0').trim_end_matches('.').to_owned()
     }
+}
+
+/// A drop-down showing a cell's full text, wrapped, with search matches
+/// highlighted. Drawn over the rows below the cell (or above, near the bottom).
+fn paint_peek(
+    painter: &egui::Painter,
+    vis: Rect,
+    cell: Rect,
+    text: &str,
+    font: &FontId,
+    query: &str,
+    query_lower: &str,
+) {
+    use egui::text::{LayoutJob, TextFormat};
+
+    let width = cell.width().max(320.0).min(vis.width() - 16.0);
+    let normal = TextFormat::simple(font.clone(), t::TEXT);
+    let hit = TextFormat {
+        background: t::MATCH_TEXT,
+        ..normal.clone()
+    };
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = width - 2.0 * PAD_X;
+    let mut last = 0;
+    for (a, b) in match_spans(text, query, query_lower) {
+        job.append(&text[last..a], 0.0, normal.clone());
+        job.append(&text[a..b], 0.0, hit.clone());
+        last = b;
+    }
+    job.append(&text[last..], 0.0, normal);
+    let galley = painter.layout_job(job);
+
+    let size = vec2(width, galley.size().y + 2.0 * 6.0);
+    // Prefer dropping down from the cell; flip up if it would run off screen.
+    let mut min = cell.min;
+    if min.y + size.y > vis.bottom() {
+        min.y = (cell.max.y - size.y).max(vis.top());
+    }
+    min.x = min.x.min(vis.right() - size.x - 4.0);
+    let rect = Rect::from_min_size(min, size);
+
+    let shadow = Color32::from_black_alpha(120);
+    painter.rect_filled(rect.translate(vec2(0.0, 3.0)), 3.0, shadow);
+    painter.rect_filled(rect, CornerRadius::same(3), t::BLACK2);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(3),
+        Stroke::new(1.5, t::ACCENT),
+        StrokeKind::Inside,
+    );
+    painter.galley(rect.min + vec2(PAD_X, 6.0), galley, t::TEXT);
 }
 
 /// Byte ranges of `query` in `text`, with the same smartcase rule as
