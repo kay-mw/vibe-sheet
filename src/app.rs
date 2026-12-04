@@ -457,6 +457,14 @@ impl App {
             (None, '0' | '^') => self.move_sel(0, -c, ext),
             (None, '$') => self.move_sel(0, cols, ext),
             (None, 'i' | 'A') => self.start_edit(None),
+            (None, 'a') => {
+                // Like `o` for rows: open a new column to the right and start
+                // by naming it (editing its header).
+                let at = self.sel.1 + 1;
+                self.insert_col(at);
+                self.select((0, at));
+                self.start_edit(None);
+            }
             (None, 'I') => {
                 self.start_edit(None);
                 if let Some(ed) = &mut self.editing {
@@ -2474,6 +2482,19 @@ mod vim_tests {
         assert_eq!(a.sel, (4, 3));
     }
 
+    #[test]
+    fn a_opens_column_right_and_names_it() {
+        let mut a = app();
+        keys(&mut a, "jaGenre");
+        a.commit_edit();
+        assert_eq!(a.sheet.cols(), 3);
+        assert_eq!(a.sheet.get(0, 1), "Genre");
+        assert_eq!(a.sheet.get(0, 2), "x"); // old column B shifted right
+        assert_eq!(a.sel, (0, 1));
+        assert_eq!(a.widths.len(), 3);
+        keys(&mut a, "uu");
+        assert_eq!(a.sheet.cols(), 2);
+    }
     #[test]
     fn yank_sets_flash_over_rows() {
         let mut a = app();
