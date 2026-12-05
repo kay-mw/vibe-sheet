@@ -5,6 +5,7 @@ use eframe::egui::{
     Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
 };
 
+use crate::rules;
 use crate::sheet::{Sheet, col_name, looks_date, looks_numeric};
 use crate::theme as t;
 
@@ -40,6 +41,10 @@ struct Editor {
     fresh: bool,
     /// Put the cursor at the start of the text (Vim `I`) instead of the end.
     cursor_at_start: bool,
+    /// Highlighted dropdown entry, and the text it was picked for (typing
+    /// more clears the highlight).
+    pick: Option<usize>,
+    pick_for: String,
 }
 
 struct SearchPrompt {
@@ -159,6 +164,10 @@ pub struct App {
     naming: Option<NamePrompt>,
     /// When the last edit happened, for autosave.
     last_edit: Option<std::time::Instant>,
+    /// Column rules from `vibe-sheet.toml`.
+    rules: rules::Store,
+    /// Where the edit dropdown was drawn, so clicking it doesn't end the edit.
+    dropdown_rect: Option<Rect>,
 }
 
 impl App {
@@ -216,6 +225,8 @@ impl App {
             folder: None,
             naming: None,
             last_edit: None,
+            rules: rules::Store::default(),
+            dropdown_rect: None,
         }
     }
 
@@ -377,9 +388,19 @@ impl App {
         self.scroll_to_sel = true;
     }
 
+    /// Keep one width per column, even for a sheet that hasn't been drawn yet
+    /// (its real widths are measured when it is), so column edits never index
+    /// past the end.
+    fn sync_widths(&mut self) {
+        if self.widths.len() != self.sheet.cols() {
+            self.widths.resize(self.sheet.cols(), 140.0);
+        }
+    }
+
     /// A Vim normal-mode keystroke. Unknown keys do nothing, so stray typing
     /// never edits a cell.
     fn vim_command(&mut self, ch: char) {
+        self.sync_widths();
         // Leader (Space) commands. Space+1…9: jump to that column, keeping the row.
         if self.vim_pending == Some(LEADER) {
             if ch == LEADER {
@@ -1071,18 +1092,161 @@ impl App {
             buf,
             fresh: true,
             cursor_at_start: false,
+            pick: None,
+            pick_for: String::new(),
         });
     }
 
+    /// Close the editor and keep what was typed. Used when the edit ends
+    /// implicitly (clicking elsewhere, switching tabs…): a value that breaks
+    /// the column's rules is still kept, never thrown away, and the cell gets
+    /// a red underline until it's fixed.
     fn commit_edit(&mut self) {
-        if let Some(ed) = self.editing.take() {
-            self.set_cell(self.sel.0, self.sel.1, ed.buf);
+        let Some(ed) = self.editing.take() else {
+            return;
+        };
+        let (r, c) = self.sel;
+        let value = match self.column_rule(c).filter(|_| r > 0) {
+            Some(rule) => match rule.check(&ed.buf) {
+                Ok(v) => v,
+                Err(why) => {
+                    self.flash(format!("Kept, but {} {why}", self.column_title(c)), false);
+                    ed.buf
+                }
+            },
+            None => ed.buf,
+        };
+        self.set_cell(r, c, value);
+    }
+
+    /// Enter / Tab / Esc: take the highlighted dropdown entry (with
+    /// `take_pick`), then check the value against the column's rules. If it's
+    /// not allowed, say why and keep the editor open. Returns whether the edit
+    /// was committed.
+    fn try_commit_edit(&mut self, take_pick: bool) -> bool {
+        if take_pick
+            && let Some(choice) = self.picked_completion()
+            && let Some(ed) = &mut self.editing
+        {
+            ed.buf = choice;
         }
+        let Some(ed) = &self.editing else {
+            return true;
+        };
+        let (r, c) = self.sel;
+        if r > 0
+            && let Some(rule) = self.column_rule(c)
+            && let Err(why) = rule.check(&ed.buf)
+        {
+            self.flash(format!("{} {why}", self.column_title(c)), false);
+            return false;
+        }
+        self.commit_edit();
+        true
+    }
+
+    /// A column's header, or its letter if the header is empty.
+    fn column_title(&self, c: usize) -> String {
+        match self.sheet.get(0, c).trim() {
+            "" => format!("Column {}", col_name(c)),
+            h => h.to_owned(),
+        }
+    }
+
+    /// Where this sheet's `vibe-sheet.toml` would be.
+    fn rules_folder(&self) -> Option<PathBuf> {
+        self.path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.folder.clone())
+    }
+
+    /// The rule for every column of the active sheet (by header).
+    fn column_rules(&self) -> Vec<Option<rules::ColumnRule>> {
+        let (Some(folder), Some(path)) = (self.rules_folder(), &self.path) else {
+            return vec![None; self.sheet.cols()];
+        };
+        let sheet = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let headers = (0..self.sheet.cols()).map(|c| self.sheet.get(0, c));
+        self.rules.for_columns(&folder, &sheet, headers)
+    }
+
+    fn column_rule(&self, c: usize) -> Option<rules::ColumnRule> {
+        self.column_rules().into_iter().nth(c).flatten()
+    }
+
+    /// Dropdown entries for the cell being edited.
+    fn current_completions(&self) -> Vec<String> {
+        let Some(ed) = &self.editing else {
+            return Vec::new();
+        };
+        let (r, c) = self.sel;
+        if r == 0 {
+            return Vec::new(); // no suggestions for header names
+        }
+        let rule = self.column_rule(c);
+        let column = (1..self.sheet.rows())
+            .filter(|&row| row != r)
+            .map(|row| self.sheet.get(row, c));
+        rules::completions(rule.as_ref(), column, &ed.buf)
+    }
+
+    /// The dropdown entry Enter/Tab would take: the highlighted one, or for a
+    /// list column the best match for what's typed.
+    fn picked_completion(&self) -> Option<String> {
+        let ed = self.editing.as_ref()?;
+        let options = self.current_completions();
+        match ed.pick {
+            Some(i) if ed.pick_for == ed.buf => options.get(i).cloned(),
+            _ => {
+                let list = self
+                    .column_rule(self.sel.1)
+                    .is_some_and(|r| r.one_of().is_some());
+                (list && !ed.buf.trim().is_empty())
+                    .then(|| options.into_iter().next())
+                    .flatten()
+            }
+        }
+    }
+
+    /// Ctrl+n / Ctrl+p / arrows move the highlight in the dropdown. Runs
+    /// before the global shortcuts so Ctrl+n isn't "new tab" mid-edit.
+    fn dropdown_keys(&mut self, ctx: &egui::Context) {
+        let options = self.current_completions();
+        if options.is_empty() {
+            return;
+        }
+        let ctrl = |k| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, k));
+        let plain = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+        let down = ctrl(Key::N) || plain(Key::ArrowDown);
+        let up = !down && (ctrl(Key::P) || plain(Key::ArrowUp));
+        if !(down || up) {
+            return;
+        }
+        let Some(ed) = &mut self.editing else { return };
+        let n = options.len();
+        let current = ed.pick.filter(|_| ed.pick_for == ed.buf);
+        ed.pick = Some(match (current, down) {
+            (None, true) => 0,
+            (None, false) => n - 1,
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+        });
+        ed.pick_for = ed.buf.clone();
     }
 
     // ---------------------------------------------------------------- input
 
     fn handle_keys(&mut self, ctx: &egui::Context, page_rows: isize) {
+        self.sync_widths();
+        if self.editing.is_some() {
+            self.dropdown_keys(ctx);
+        }
         let sc = |m, k| KeyboardShortcut::new(m, k);
         let cmd = Modifiers::COMMAND;
         let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
@@ -1113,25 +1277,30 @@ impl App {
             // These must be taken before the TextEdit sees them.
             let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
             let shift_key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, k));
+            // Enter/Tab/Esc first take a highlighted dropdown entry, then
+            // check the value against the column's rules. If it's not
+            // allowed, the editor stays open with a message.
             if key(Key::Escape) {
                 // Like Vim: Esc keeps what you typed and returns to normal mode.
-                self.commit_edit();
+                self.try_commit_edit(false);
             } else if key(Key::Enter) {
-                self.commit_edit();
-                if self.sel.0 + 1 == self.sheet.rows() {
-                    // Enter on the last row grows the sheet: quick data entry.
-                    self.insert_row(self.sel.0 + 1);
-                } else {
-                    self.move_sel(1, 0, false);
+                if self.try_commit_edit(true) {
+                    if self.sel.0 + 1 == self.sheet.rows() {
+                        // Enter on the last row grows the sheet: quick data entry.
+                        self.insert_row(self.sel.0 + 1);
+                    } else {
+                        self.move_sel(1, 0, false);
+                    }
                 }
             } else if shift_key(Key::Enter) {
-                self.commit_edit();
-                self.move_sel(-1, 0, false);
+                if self.try_commit_edit(true) {
+                    self.move_sel(-1, 0, false);
+                }
             } else if shift_key(Key::Tab) {
-                self.commit_edit();
-                self.move_sel(0, -1, false);
-            } else if key(Key::Tab) {
-                self.commit_edit();
+                if self.try_commit_edit(true) {
+                    self.move_sel(0, -1, false);
+                }
+            } else if key(Key::Tab) && self.try_commit_edit(true) {
                 self.move_sel(0, 1, false);
             }
             return;
@@ -1527,6 +1696,22 @@ impl App {
         let line = Stroke::new(1.0, t::GRIDLINE);
 
         // Search highlight: the live query while typing, else the last search.
+        // Column rules, and each "scale" column's min/max when the rule
+        // doesn't give a range itself.
+        let col_rules = self.column_rules();
+        let data_ranges: Vec<Option<(f64, f64)>> = col_rules
+            .iter()
+            .enumerate()
+            .map(|(c, rule)| {
+                rule.as_ref().filter(|r| r.wants_data_range())?;
+                (1..self.sheet.rows())
+                    .filter_map(|r| self.sheet.get(r, c).trim().parse::<f64>().ok())
+                    .fold(None, |acc: Option<(f64, f64)>, v| {
+                        Some(acc.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))))
+                    })
+            })
+            .collect();
+
         let hl_query = match (&self.search, &self.last_search) {
             (Some(s), _) => Some(s.buf.clone()),
             (None, Some((q, _))) if self.hl_search => Some(q.clone()),
@@ -1622,6 +1807,15 @@ impl App {
                         painter.rect_filled(row_rect, 0.0, t::CURSOR_LINE);
                     }
                 }
+                // Conditional colours from vibe-sheet.toml, under everything else.
+                for c in first_col..last_col {
+                    let Some(rule) = &col_rules[c] else { continue };
+                    for r in first_row..last_row {
+                        if let Some(colour) = rule.fill(self.sheet.get(r, c), data_ranges[c]) {
+                            painter.rect_filled(cell_rect(r, c), 0.0, colour.gamma_multiply(0.30));
+                        }
+                    }
+                }
                 // Range fill sits under the text.
                 let body_range = (multi && r1 >= 1).then(|| {
                     Rect::from_min_max(
@@ -1656,6 +1850,21 @@ impl App {
                         if !text.is_empty() {
                             let hl = hl_query.as_deref().map(|q| (q, hl_lower.as_str()));
                             paint_cell_text(&painter, cell_rect(r, c), text, &font, hl);
+                        }
+                    }
+                }
+                // Values that break the column's rules get a red underline.
+                for (c, rule) in col_rules.iter().enumerate().take(last_col).skip(first_col) {
+                    let Some(rule) = rule else { continue };
+                    for r in first_row..last_row {
+                        let v = self.sheet.get(r, c);
+                        if !v.trim().is_empty() && rule.check(v).is_err() {
+                            let cr = cell_rect(r, c);
+                            painter.hline(
+                                (cr.left() + 4.0)..=(cr.right() - 4.0),
+                                cr.bottom() - 3.0,
+                                Stroke::new(2.0, t::RED),
+                            );
                         }
                     }
                 }
@@ -2023,8 +2232,85 @@ impl App {
                         r.request_focus();
                         ed.fresh = false;
                     } else if r.lost_focus() {
-                        // Clicked somewhere else (toolbar, outside the grid, …).
-                        self.commit_edit();
+                        // Clicked somewhere else (toolbar, outside the grid, …),
+                        // unless it was on the dropdown: keep editing for that.
+                        let on_dropdown = ui
+                            .input(|i| i.pointer.interact_pos())
+                            .is_some_and(|p| self.dropdown_rect.is_some_and(|d| d.contains(p)));
+                        if on_dropdown {
+                            r.request_focus();
+                        } else {
+                            self.commit_edit();
+                        }
+                    }
+                }
+
+                // --- dropdown under the cell editor
+                self.dropdown_rect = None;
+                let options = self.current_completions();
+                if let Some(ed) = &self.editing
+                    && !options.is_empty()
+                {
+                    let picked = ed.pick.filter(|_| ed.pick_for == ed.buf);
+                    // In a list column, Enter takes the best match even
+                    // without a highlight, so show that one softly.
+                    let is_list = col_rules
+                        .get(self.sel.1)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|r| r.one_of().is_some());
+                    let implicit =
+                        (picked.is_none() && is_list && !ed.buf.trim().is_empty()).then_some(0);
+                    let cr = cell_rect(self.sel.0, self.sel.1);
+                    let item_h = 26.0;
+                    let size = vec2(cr.width().max(220.0), options.len() as f32 * item_h + 8.0);
+                    let mut top = cr.bottom() + 2.0;
+                    if top + size.y > vis.bottom() {
+                        top = cr.top() - 2.0 - size.y; // no room below: open upwards
+                    }
+                    let list = Rect::from_min_size(pos2(cr.left(), top), size);
+                    painter.rect_filled(
+                        list.translate(vec2(0.0, 3.0)),
+                        4.0,
+                        Color32::from_black_alpha(120),
+                    );
+                    painter.rect_filled(list, CornerRadius::same(4), t::BLACK2);
+                    painter.rect_stroke(
+                        list,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0, t::BLACK5),
+                        StrokeKind::Inside,
+                    );
+                    let mut chosen = None;
+                    for (i, option) in options.iter().enumerate() {
+                        let row = Rect::from_min_size(
+                            pos2(list.left() + 4.0, list.top() + 4.0 + i as f32 * item_h),
+                            vec2(list.width() - 8.0, item_h),
+                        );
+                        let hit = ui.interact(row, Id::unique(("dropdown", i)), Sense::click());
+                        if picked == Some(i) {
+                            painter.rect_filled(row, CornerRadius::same(3), t::BLACK5);
+                            let bar = Rect::from_min_size(row.min, vec2(2.0, row.height()));
+                            painter.rect_filled(bar, 0.0, t::ACCENT);
+                        } else if hit.hovered() || implicit == Some(i) {
+                            painter.rect_filled(row, CornerRadius::same(3), t::BLACK4);
+                        }
+                        painter.with_clip_rect(row).text(
+                            pos2(row.left() + PAD_X, row.center().y),
+                            Align2::LEFT_CENTER,
+                            option,
+                            font.clone(),
+                            t::TEXT,
+                        );
+                        if hit.clicked() {
+                            chosen = Some(option.clone());
+                        }
+                    }
+                    self.dropdown_rect = Some(list);
+                    if let Some(choice) = chosen {
+                        if let Some(ed) = &mut self.editing {
+                            ed.buf = choice;
+                        }
+                        self.try_commit_edit(false);
                     }
                 }
 
@@ -2274,6 +2560,13 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
+        // Pick up edits to vibe-sheet.toml.
+        if let Some(folder) = self.rules_folder()
+            && let Some(err) = self.rules.refresh(&folder)
+        {
+            self.flash(err, false);
+        }
+
         if self.pending.is_none() && self.naming.is_none() {
             let page_rows = (ctx.content_rect().height() / ROW_H) as isize - 3;
             self.handle_keys(&ctx, page_rows.max(1));
@@ -2362,6 +2655,99 @@ mod vim_tests_support {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::vim_tests_support::{keys, tmp_dir};
+    use super::*;
+
+    /// albums.csv with Artist / Rating / Mood, plus a vibe-sheet.toml.
+    fn app_with_rules(name: &str) -> (App, std::path::PathBuf) {
+        let dir = tmp_dir(name);
+        std::fs::write(
+            dir.join("albums.csv"),
+            "Artist,Rating,Mood\nPink Floyd,9,chill\nRadiohead,8,sad\nPinkPantheress,7,hype\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(rules::FILE_NAME),
+            "[albums.Rating]\ncolour = \"scale\"\nvalidate = { min = 0, max = 10 }\n\n\
+             [albums.Mood]\nvalidate = { one_of = [\"chill\", \"hype\", \"sad\"] }\n",
+        )
+        .unwrap();
+        let mut a = App::blank();
+        a.open_args(vec![dir.clone()]);
+        assert!(a.rules.refresh(&dir).is_none());
+        (a, dir)
+    }
+
+    #[test]
+    fn enter_refuses_out_of_range_and_keeps_editing() {
+        let (mut a, dir) = app_with_rules("rule-range");
+        keys(&mut a, "l"); // Rating column, row 1
+        a.start_edit(Some("11".into()));
+        assert!(!a.try_commit_edit(true));
+        assert!(a.editing.is_some()); // still editing
+        assert_eq!(a.sheet.get(1, 1), "9");
+        a.editing.as_mut().unwrap().buf = "10".into();
+        assert!(a.try_commit_edit(true));
+        assert_eq!(a.sheet.get(1, 1), "10");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn implicit_commit_keeps_bad_value() {
+        let (mut a, dir) = app_with_rules("rule-soft");
+        keys(&mut a, "l");
+        a.start_edit(Some("great".into()));
+        a.commit_edit(); // e.g. clicked elsewhere
+        assert_eq!(a.sheet.get(1, 1), "great"); // kept, underlined in red
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn list_column_takes_best_match_and_fixes_case() {
+        let (mut a, dir) = app_with_rules("rule-list");
+        keys(&mut a, "$"); // Mood
+        a.start_edit(Some("hy".into()));
+        assert_eq!(a.current_completions(), ["hype"]);
+        assert!(a.try_commit_edit(true));
+        assert_eq!(a.sheet.get(1, 2), "hype");
+        a.start_edit(Some("SAD".into()));
+        assert!(a.try_commit_edit(false));
+        assert_eq!(a.sheet.get(1, 2), "sad");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dropdown_suggests_existing_values_in_plain_columns() {
+        let (mut a, dir) = app_with_rules("rule-suggest");
+        keys(&mut a, "jj"); // Artist, row 3
+        a.start_edit(Some("pink".into()));
+        assert_eq!(a.current_completions(), ["Pink Floyd"]); // own row excluded
+        // No highlight: Enter keeps exactly what was typed.
+        assert!(a.try_commit_edit(true));
+        assert_eq!(a.sheet.get(3, 0), "pink");
+        // With a highlight, Enter takes it.
+        a.start_edit(Some("pi".into()));
+        let ed = a.editing.as_mut().unwrap();
+        ed.pick = Some(0);
+        ed.pick_for = "pi".into();
+        assert!(a.try_commit_edit(true));
+        assert_eq!(a.sheet.get(3, 0), "Pink Floyd");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rules_follow_a_moved_column() {
+        let (mut a, dir) = app_with_rules("rule-move");
+        keys(&mut a, "ldcp"); // move Rating to the end
+        assert_eq!(a.sheet.get(0, 2), "Rating");
+        a.start_edit(Some("42".into()));
+        assert!(!a.try_commit_edit(true));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

@@ -2,6 +2,7 @@
 
 mod app;
 mod fonts;
+mod rules;
 mod sheet;
 mod theme;
 

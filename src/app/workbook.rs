@@ -814,3 +814,47 @@ mod render_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod rule_render_tests {
+    use super::super::vim_tests_support::{keys, tmp_dir};
+    use super::*;
+
+    #[test]
+    fn colours_underlines_and_dropdown_draw() {
+        let dir = tmp_dir("rule-render");
+        std::fs::write(
+            dir.join("a.csv"),
+            "Artist,Rating,Mood\nPink Floyd,9,chill\nPink Floyd,42,nope\nRadiohead,3,sad\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(crate::rules::FILE_NAME),
+            "[a.Rating]\ncolour = \"scale\"\nvalidate = { min = 0, max = 10 }\n\
+             [a.Mood]\nvalidate = { one_of = [\"chill\", \"hype\", \"sad\"] }\n\
+             colour = { equals = { chill = \"blue\" } }\n",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::blank();
+        app.open_args(vec![dir.clone()]);
+        let mut f = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut App| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                eframe::App::ui(app, ui, &mut f);
+            });
+            out.textures_delta.clear();
+        };
+        draw(&mut app); // loads the rules, sizes columns
+        keys(&mut app, "jj");
+        app.start_edit(Some("pi".into())); // Artist dropdown
+        draw(&mut app);
+        assert!(app.dropdown_rect.is_some());
+        app.editing = None;
+        keys(&mut app, "$");
+        app.start_edit(Some(String::new())); // Mood: full list
+        draw(&mut app);
+        assert!(app.dropdown_rect.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
