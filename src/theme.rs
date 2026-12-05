@@ -29,6 +29,7 @@ pub const YELLOW: Color32 = hex(0xc4b28a);
 pub const ORANGE: Color32 = hex(0xb6927b);
 pub const RED: Color32 = hex(0xc4746e);
 pub const GREEN: Color32 = hex(0x87a987);
+pub const AQUA: Color32 = hex(0x8ea4a2);
 pub const BLUE: Color32 = hex(0x8ba4b0);
 pub const VIOLET: Color32 = hex(0x8992a7);
 pub const WAVE_BLUE: Color32 = hex(0x2d4f67);
@@ -51,6 +52,7 @@ pub const HEADER_SEL: Color32 = BLACK4;
 pub const ACCENT: Color32 = YELLOW;
 pub const TEXT: Color32 = WHITE;
 pub const NUMBER: Color32 = PINK;
+pub const DATE: Color32 = AQUA; // YYYY-MM-DD cells
 pub const HEADER_TEXT: Color32 = BLUE;
 pub const DIM: Color32 = BLACK6;
 

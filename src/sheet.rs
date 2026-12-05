@@ -196,6 +196,31 @@ pub fn looks_numeric(s: &str) -> bool {
     !s.is_empty() && s.parse::<f64>().is_ok()
 }
 
+/// An ISO 8601 calendar date, `YYYY-MM-DD`, with a real month and day.
+pub fn looks_date(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    let num = |r: std::ops::Range<usize>| -> Option<u32> {
+        b[r].iter().try_fold(0, |n, &d| {
+            d.is_ascii_digit().then(|| n * 10 + u32::from(d - b'0'))
+        })
+    };
+    let (Some(year), Some(month), Some(day)) = (num(0..4), num(5..7), num(8..10)) else {
+        return false;
+    };
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
+}
+
 /// Spreadsheet-style column name: 0 -> A, 25 -> Z, 26 -> AA.
 pub fn col_name(mut c: usize) -> String {
     let mut out = Vec::new();
@@ -273,5 +298,25 @@ mod save_tests {
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(text, "Column 1,Column 2,Column 3\n,,\n,x,\n");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::looks_date;
+
+    #[test]
+    fn iso_dates() {
+        assert!(looks_date("2026-12-04"));
+        assert!(looks_date(" 2019-09-30 "));
+        assert!(looks_date("2024-02-29")); // leap year
+        assert!(!looks_date("2025-02-29"));
+        assert!(!looks_date("2026-13-01"));
+        assert!(!looks_date("2026-04-31"));
+        assert!(!looks_date("2026-1-04"));
+        assert!(!looks_date("2026/12/04"));
+        assert!(!looks_date("04-12-2026"));
+        assert!(!looks_date("2026-12-04T10:00"));
+        assert!(!looks_date("abcd-ef-gh"));
     }
 }

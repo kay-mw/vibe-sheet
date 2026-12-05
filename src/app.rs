@@ -5,7 +5,7 @@ use eframe::egui::{
     Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
 };
 
-use crate::sheet::{Sheet, col_name, looks_numeric};
+use crate::sheet::{Sheet, col_name, looks_date, looks_numeric};
 use crate::theme as t;
 
 mod workbook;
@@ -2206,6 +2206,8 @@ fn paint_cell_text(
     };
     let color = if looks_numeric(text) {
         t::NUMBER
+    } else if looks_date(text) {
+        t::DATE
     } else {
         t::TEXT
     };
