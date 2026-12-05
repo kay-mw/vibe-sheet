@@ -524,6 +524,15 @@ impl App {
             (Some('y'), 'y') => self.vim_yank_rows(n),
             (Some('d'), 'c') => self.vim_delete_cols(n),
             (Some('y'), 'c') => self.vim_yank_cols(n),
+            (Some('y'), 'l') => {
+                // yl: yank just this cell (also to the system clipboard).
+                let (r, c) = self.sel;
+                let value = self.sheet.get(r, c).to_owned();
+                self.clipboard_out = Some(value.clone());
+                self.register = Some(Register::Cell(value));
+                self.yank_flash = Some((r, c, r, c, f64::NAN));
+                self.flash("Yanked cell".into(), true);
+            }
             // Any other pending combination is cancelled by this key.
             (Some(_), _) => {}
 
@@ -3148,6 +3157,15 @@ mod vim_tests {
             a.last_opened.as_deref(),
             Some("https://rateyourmusic.com/release/album/x")
         );
+    }
+
+    #[test]
+    fn yl_yanks_one_cell_and_p_pastes_it() {
+        let mut a = app();
+        keys(&mut a, "ylGp");
+        assert_eq!(col_a(&a), ["1", "2", "3", "4", "1"]);
+        assert_eq!(a.clipboard_out.as_deref(), Some("1"));
+        assert!(a.yank_flash.is_some());
     }
     #[test]
     fn leader_then_other_key_does_nothing() {
