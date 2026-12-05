@@ -414,6 +414,18 @@ impl App {
                 self.open_name_prompt();
                 return;
             }
+            if ch == 's' || ch == 'S' {
+                // Space s / Space S: sort rows by this column, ascending / descending.
+                self.vim_pending = None;
+                let c = self.sel.1;
+                self.sort(c, ch == 's');
+                let arrow = if ch == 's' { "↑" } else { "↓" };
+                self.flash(
+                    format!("Sorted by {} {arrow} (u to undo)", self.column_title(c)),
+                    true,
+                );
+                return;
+            }
             if let Some(d) = ch.to_digit(10).filter(|&d| d >= 1) {
                 let col = (d as usize - 1).min(self.sheet.cols() - 1);
                 let ext = self.visual != Visual::Off;
@@ -3043,6 +3055,18 @@ mod vim_tests {
         keys(&mut a, "4");
         assert_eq!(a.sel, (1, 3));
         assert!(a.vim_pending.is_none());
+    }
+
+    #[test]
+    fn leader_s_sorts_by_current_column() {
+        let mut a = app(); // column A: 1..5
+        keys(&mut a, " S");
+        assert_eq!(col_a(&a), ["5", "4", "3", "2", "1"]);
+        keys(&mut a, " s");
+        assert_eq!(col_a(&a), ["1", "2", "3", "4", "5"]);
+        assert_eq!(a.sheet.get(0, 0), "h"); // header stays
+        keys(&mut a, "u");
+        assert_eq!(col_a(&a), ["5", "4", "3", "2", "1"]);
     }
     #[test]
     fn leader_then_other_key_does_nothing() {
