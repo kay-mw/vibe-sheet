@@ -170,6 +170,8 @@ pub struct App {
     dropdown_rect: Option<Rect>,
     /// The last link opened (handy for tests; the browser does the rest).
     last_opened: Option<String>,
+    /// How far the grid is scrolled down (for tests).
+    scroll_top: f32,
 }
 
 impl App {
@@ -230,6 +232,7 @@ impl App {
             rules: rules::Store::default(),
             dropdown_rect: None,
             last_opened: None,
+            scroll_top: 0.0,
         }
     }
 
@@ -1802,7 +1805,10 @@ impl App {
 
         egui::ScrollArea::both()
             .auto_shrink(false)
+            // Keyboard jumps (G, gg, Ctrl+d…) land instantly, like Vim.
+            .animated(false)
             .show_viewport(ui, |ui, viewport| {
+                self.scroll_top = viewport.min.y;
                 let (rect, resp) = ui.allocate_exact_size(total, Sense::click_and_drag());
                 let origin = rect.min;
                 let vis = viewport.translate(origin.to_vec2());
@@ -2174,7 +2180,8 @@ impl App {
                 // Right-click menu.
                 let menu_sel = self.sel;
                 let (mr0, mc0, mr1, mc1) = self.range();
-                let n_rows = mr1 - mr0.max(1) + 1;
+                // Data rows in the selection (the header never counts).
+                let n_rows = (mr1 + 1).saturating_sub(mr0.max(1));
                 let n_cols = mc1 - mc0 + 1;
                 let plural = |n: usize, word: &str| {
                     if n == 1 {
@@ -2365,13 +2372,11 @@ impl App {
                 if self.scroll_to_sel && self.dragging.is_none() {
                     self.scroll_to_sel = false;
                     let (r, c) = self.sel;
+                    // The header row is pinned, so going to it (gg, k from row
+                    // 1…) means "go to the top": aim for the first data row
+                    // with the header space above it, i.e. fully scrolled up.
                     let mut target = cell_rect(r.max(1), c);
                     target.min -= vec2(gutter, HEADER_H);
-                    if r == 0 {
-                        // Header is sticky: only scroll horizontally.
-                        target.min.y = vis.top();
-                        target.max.y = vis.top() + 1.0;
-                    }
                     ui.scroll_to_rect(target, None);
                 }
                 self.scroll_to_sel = false;

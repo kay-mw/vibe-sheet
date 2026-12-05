@@ -858,3 +858,49 @@ mod rule_render_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::super::vim_tests_support::{keys, tmp_dir};
+    use super::*;
+
+    #[test]
+    fn gg_scrolls_all_the_way_back_up() {
+        let dir = tmp_dir("scroll");
+        let body: String = (1..=300).map(|i| format!("{i}\n")).collect();
+        std::fs::write(dir.join("a.csv"), format!("N\n{body}")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::blank();
+        app.open_args(vec![dir.clone()]);
+        let mut f = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut App| {
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    eframe::App::ui(app, ui, &mut f);
+                });
+                out.textures_delta.clear();
+            }
+        };
+        draw(&mut app);
+        keys(&mut app, "G");
+        draw(&mut app);
+        assert!(app.scroll_top > 1000.0, "G scrolled to {}", app.scroll_top);
+        keys(&mut app, "gg");
+        draw(&mut app);
+        assert_eq!(app.sel.0, 0);
+        assert_eq!(app.scroll_top, 0.0);
+        // And from the bottom, k all the way to row 1 also ends at the top.
+        keys(&mut app, "G299k");
+        draw(&mut app);
+        assert_eq!(app.sel.0, 1);
+        assert_eq!(app.scroll_top, 0.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
