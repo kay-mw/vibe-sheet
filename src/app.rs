@@ -157,6 +157,8 @@ pub struct App {
     folder: Option<PathBuf>,
     /// The "new sheet" name prompt, while it's open.
     naming: Option<NamePrompt>,
+    /// When the last edit happened, for autosave.
+    last_edit: Option<std::time::Instant>,
 }
 
 impl App {
@@ -213,6 +215,7 @@ impl App {
             active: 0,
             folder: None,
             naming: None,
+            last_edit: None,
         }
     }
 
@@ -900,6 +903,7 @@ impl App {
         }
         self.redo.clear();
         self.dirty = true;
+        self.last_edit = Some(std::time::Instant::now());
     }
 
     fn apply(&mut self, op: Op) -> Op {
@@ -948,6 +952,7 @@ impl App {
 
     fn after_history_move(&mut self) {
         self.dirty = true;
+        self.last_edit = Some(std::time::Instant::now());
         self.widths.resize(self.sheet.cols(), 120.0);
         self.clamp_sel();
         self.scroll_to_sel = true;
@@ -2255,11 +2260,15 @@ impl eframe::App for App {
             self.open_path(p);
         }
 
-        // Closing the window with unsaved changes asks first.
-        if ctx.input(|i| i.viewport().close_requested()) && self.any_dirty() && !self.allow_close {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        // Closing the window: autosave everything, then only ask about sheets
+        // that have nowhere to save (untitled ones).
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             self.commit_edit();
-            self.pending = Some(Pending::Quit);
+            self.autosave(&ctx, true);
+            if self.any_dirty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.pending = Some(Pending::Quit);
+            }
         }
         if self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -2304,6 +2313,11 @@ impl eframe::App for App {
 
         self.confirm_dialog(&ctx);
         self.name_dialog(&ctx);
+
+        // Autosave after a quiet second, or straight away when you switch
+        // to another window.
+        let unfocused = ctx.input(|i| i.viewport().focused == Some(false));
+        self.autosave(&ctx, unfocused);
 
         let title = format!(
             "{}{} — vibe-sheet",

@@ -14,6 +14,9 @@ use super::{App, Cell, FONT_SIZE, Op, Pending, Visual, divider};
 use crate::sheet::Sheet;
 use crate::theme as t;
 
+/// How long editing must be quiet before autosave writes the files.
+const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// One sheet's state while it isn't the active tab.
 pub(super) struct Doc {
     sheet: Sheet,
@@ -345,6 +348,51 @@ impl App {
         }
     }
 
+    /// Autosave: write every sheet that has a file and unsaved changes, once
+    /// editing has been quiet for `AUTOSAVE_DELAY` (or right away with
+    /// `now`, e.g. when the window loses focus or closes). Untitled sheets
+    /// have nowhere to go, so they wait for a real Save.
+    pub(super) fn autosave(&mut self, ctx: &egui::Context, now: bool) {
+        let Some(last) = self.last_edit else { return };
+        if !now {
+            // Wait for the cell editor to close, and for a quiet moment.
+            if self.editing.is_some() {
+                return;
+            }
+            let quiet = last.elapsed();
+            if quiet < AUTOSAVE_DELAY {
+                // egui only redraws on input, so ask to be woken up.
+                ctx.request_repaint_after(AUTOSAVE_DELAY - quiet);
+                return;
+            }
+        }
+        self.last_edit = None; // a failed save won't retry until the next edit
+
+        let mut errors = Vec::new();
+        if self.dirty
+            && let Some(path) = &self.path
+        {
+            match self.sheet.save(path) {
+                Ok(()) => self.dirty = false,
+                Err(e) => errors.push(format!("{}: {e}", tab_name(Some(path)))),
+            }
+        }
+        for (i, doc) in self.tabs.iter_mut().enumerate() {
+            if i == self.active || !doc.dirty {
+                continue;
+            }
+            if let Some(path) = &doc.path {
+                match doc.sheet.save(path) {
+                    Ok(()) => doc.dirty = false,
+                    Err(e) => errors.push(format!("{}: {e}", doc.name())),
+                }
+            }
+        }
+        if !errors.is_empty() {
+            self.flash(format!("Autosave failed. {}", errors.join("; ")), false);
+        }
+    }
+
     /// Save every sheet with unsaved changes. Returns false if any save
     /// failed or was cancelled.
     pub(super) fn save_all(&mut self) -> bool {
@@ -640,6 +688,69 @@ mod tests {
         assert_eq!(a.tab_count(), 1);
         assert_eq!(a.tab_label(0), "untitled");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Pretend the last edit was a while ago, so autosave is due.
+    fn age_last_edit(a: &mut App) {
+        a.last_edit = Some(std::time::Instant::now() - std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn autosave_writes_every_dirty_sheet_once_quiet() {
+        let dir = tmp_dir("autosave");
+        write(&dir, "a.csv", "A\n1\n");
+        write(&dir, "b.csv", "B\n2\n");
+        let ctx = egui::Context::default();
+        let mut a = App::blank();
+        a.open_args(vec![dir.clone()]);
+        keys(&mut a, "x"); // edit a
+        keys(&mut a, "gtx"); // edit b, now active
+        assert!(a.any_dirty());
+
+        a.autosave(&ctx, false); // too soon: nothing written
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.csv")).unwrap(),
+            "A\n1\n"
+        );
+
+        age_last_edit(&mut a);
+        a.autosave(&ctx, false);
+        assert!(!a.any_dirty());
+        assert_eq!(std::fs::read_to_string(dir.join("a.csv")).unwrap(), "A\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.csv")).unwrap(), "B\n");
+        keys(&mut a, "u"); // undo history survives a save
+        assert_eq!(a.sheet.get(1, 0), "2");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn autosave_waits_for_cell_editor_unless_forced() {
+        let dir = tmp_dir("autosave-edit");
+        write(&dir, "a.csv", "A\n1\n");
+        let ctx = egui::Context::default();
+        let mut a = App::blank();
+        a.open_args(vec![dir.clone()]);
+        keys(&mut a, "x");
+        keys(&mut a, "jihello"); // still typing in a cell
+        age_last_edit(&mut a);
+        a.autosave(&ctx, false);
+        assert!(a.dirty); // waited
+        a.autosave(&ctx, true); // window lost focus: save what's committed
+        assert!(!a.dirty);
+        assert_eq!(std::fs::read_to_string(dir.join("a.csv")).unwrap(), "A\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn autosave_leaves_untitled_sheets_alone() {
+        let ctx = egui::Context::default();
+        let mut a = App::blank();
+        keys(&mut a, "x");
+        a.sheet.set(1, 0, "x".into());
+        a.dirty = true;
+        age_last_edit(&mut a);
+        a.autosave(&ctx, true);
+        assert!(a.dirty); // nowhere to save it; quitting will still ask
     }
 
     #[test]
