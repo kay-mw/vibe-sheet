@@ -374,6 +374,29 @@ mod tests {
     }
 
     #[test]
+    fn all_toml_nesting_styles_mean_the_same() {
+        let dotted_headers = rules(
+            "[ratings.Rating]\ncolour = \"scale\"\nvalidate = { min = 0, max = 10 }\n\
+             [ratings.Comments]\nsuggest = false\n",
+        );
+        let dotted_keys = rules(
+            "[ratings]\nRating.colour = \"scale\"\nRating.validate = { min = 0, max = 10 }\n\
+             Comments.suggest = false\n",
+        );
+        let inline = rules(
+            "[ratings]\nRating = { colour = \"scale\", validate = { min = 0, max = 10 } }\n\
+             Comments = { suggest = false }\n",
+        );
+        for r in [&dotted_headers, &dotted_keys, &inline] {
+            assert_eq!(
+                r["ratings"]["Rating"].check("11"),
+                Err("must be from 0 to 10".into())
+            );
+            assert!(r["ratings"]["Rating"].fill("10", None).is_some());
+            assert!(!r["ratings"]["Comments"].suggests());
+        }
+    }
+    #[test]
     fn rejects_typos_in_keys() {
         assert!(toml::from_str::<Rules>("[s.c]\nvalidte = { min = 0 }").is_err());
     }
