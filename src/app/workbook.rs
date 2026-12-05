@@ -825,7 +825,7 @@ mod rule_render_tests {
         let dir = tmp_dir("rule-render");
         std::fs::write(
             dir.join("a.csv"),
-            "Artist,Rating,Mood\nPink Floyd,9,chill\nPink Floyd,42,nope\nRadiohead,3,sad\n",
+            "Artist,Rating,Mood\nPink Floyd,9,chill\nPink Floyd,42,nope\nsee https://radiohead.com/ ok,3,sad\n",
         )
         .unwrap();
         std::fs::write(

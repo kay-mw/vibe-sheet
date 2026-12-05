@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 
 use crate::rules;
-use crate::sheet::{Sheet, col_name, looks_date, looks_numeric};
+use crate::sheet::{Sheet, col_name, first_link, link_spans, looks_date, looks_numeric};
 use crate::theme as t;
 
 mod workbook;
@@ -168,6 +168,8 @@ pub struct App {
     rules: rules::Store,
     /// Where the edit dropdown was drawn, so clicking it doesn't end the edit.
     dropdown_rect: Option<Rect>,
+    /// The last link opened (handy for tests; the browser does the rest).
+    last_opened: Option<String>,
 }
 
 impl App {
@@ -227,6 +229,7 @@ impl App {
             last_edit: None,
             rules: rules::Store::default(),
             dropdown_rect: None,
+            last_opened: None,
         }
     }
 
@@ -397,6 +400,20 @@ impl App {
         }
     }
 
+    /// `gx` / Ctrl+click: open the first link in the cursor's cell in the
+    /// default browser.
+    fn open_link_in_cell(&mut self) {
+        let text = self.sheet.get(self.sel.0, self.sel.1);
+        let Some(url) = first_link(text).map(str::to_owned) else {
+            self.flash("No link in this cell".into(), false);
+            return;
+        };
+        self.flash(format!("Opening {url}"), true);
+        self.last_opened = Some(url.clone());
+        #[cfg(not(test))]
+        open_in_browser(url);
+    }
+
     /// A Vim normal-mode keystroke. Unknown keys do nothing, so stray typing
     /// never edits a cell.
     fn vim_command(&mut self, ch: char) {
@@ -495,6 +512,7 @@ impl App {
                 let target = if explicit_count > 0 { n as isize } else { 0 };
                 self.move_sel(target - r, 0, ext);
             }
+            (Some('g'), 'x') => self.open_link_in_cell(), // gx: open the link here
             (Some('g'), 't') if explicit_count > 0 => self.switch_tab(n - 1), // 3gt: tab 3
             (Some('g'), 't') => self.cycle_tab(true),
             (Some('g'), 'T') => {
@@ -2096,6 +2114,14 @@ impl App {
                         self.anchor = cell;
                         self.dragging = primary_pressed.then_some(Drag::Cells);
                         self.visual = Visual::Off;
+                        // Ctrl+click on a link opens it.
+                        if primary_pressed
+                            && ui.input(|i| i.modifiers.command)
+                            && first_link(self.sheet.get(h.r, h.c)).is_some()
+                        {
+                            self.dragging = None;
+                            self.open_link_in_cell();
+                        }
                     }
                 }
 
@@ -2490,6 +2516,23 @@ fn match_spans(text: &str, query: &str, query_lower: &str) -> Vec<(usize, usize)
         .collect()
 }
 
+/// Hand a URL to the desktop (xdg-open) without blocking the UI, and reap
+/// the helper process when it exits.
+#[cfg(not(test))]
+fn open_in_browser(url: String) {
+    use std::process::{Command, Stdio};
+    let child = Command::new("xdg-open")
+        .arg(&url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
 /// Draw a cell's text: first line only, numbers right-aligned, and any
 /// search matches (`hl` = query and its lowercase) boxed behind the text.
 fn paint_cell_text(
@@ -2514,7 +2557,28 @@ fn paint_cell_text(
     } else {
         t::TEXT
     };
-    let galley = painter.layout_no_wrap(shown, font.clone(), color);
+    // Links are blue and underlined, even inside other text.
+    let links = link_spans(first);
+    let galley = if links.is_empty() {
+        painter.layout_no_wrap(shown, font.clone(), color)
+    } else {
+        use egui::text::{LayoutJob, TextFormat};
+        let normal = TextFormat::simple(font.clone(), color);
+        let link = TextFormat {
+            color: t::BLUE,
+            underline: Stroke::new(1.0, t::BLUE),
+            ..normal.clone()
+        };
+        let mut job = LayoutJob::default();
+        let mut last = 0;
+        for &(a, b) in &links {
+            job.append(&shown[last..a], 0.0, normal.clone());
+            job.append(&shown[a..b], 0.0, link.clone());
+            last = b;
+        }
+        job.append(&shown[last..], 0.0, normal);
+        painter.layout_job(job)
+    };
     let size = galley.size();
     let x0 = if looks_numeric(text) {
         inner.right() - size.x
@@ -3067,6 +3131,23 @@ mod vim_tests {
         assert_eq!(a.sheet.get(0, 0), "h"); // header stays
         keys(&mut a, "u");
         assert_eq!(col_a(&a), ["5", "4", "3", "2", "1"]);
+    }
+
+    #[test]
+    fn gx_opens_the_link_in_the_cell() {
+        let mut a = app();
+        a.sheet.set(
+            1,
+            1,
+            "RYM: https://rateyourmusic.com/release/album/x.".into(),
+        );
+        keys(&mut a, "gx");
+        assert!(a.last_opened.is_none()); // column A has no link
+        keys(&mut a, "lgx");
+        assert_eq!(
+            a.last_opened.as_deref(),
+            Some("https://rateyourmusic.com/release/album/x")
+        );
     }
     #[test]
     fn leader_then_other_key_does_nothing() {

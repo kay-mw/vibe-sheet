@@ -196,6 +196,54 @@ pub fn looks_numeric(s: &str) -> bool {
     !s.is_empty() && s.parse::<f64>().is_ok()
 }
 
+/// Byte ranges of web links (`http://…`, `https://…`) in `text`. A link runs
+/// to the next whitespace, minus trailing punctuation from the surrounding
+/// sentence ("see https://x.com." → no final dot; a `)` is kept only if the
+/// link has a matching `(`, as in Wikipedia URLs).
+pub fn link_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut from = 0;
+    while let Some(i) = ["https://", "http://"]
+        .iter()
+        .filter_map(|p| text[from..].find(p))
+        .min()
+    {
+        let start = from + i;
+        let mut end = text[start..]
+            .find(char::is_whitespace)
+            .map_or(text.len(), |n| start + n);
+        loop {
+            let url = &text[start..end];
+            let Some(last) = url.chars().last() else {
+                break;
+            };
+            let trim = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' | '"' | '\'' | ']' | '}' | '>' => true,
+                ')' => url.matches('(').count() < url.matches(')').count(),
+                _ => false,
+            };
+            if !trim {
+                break;
+            }
+            end -= last.len_utf8();
+        }
+        // Must have something after the scheme.
+        if text[start..end]
+            .split_once("://")
+            .is_some_and(|(_, rest)| !rest.is_empty())
+        {
+            spans.push((start, end));
+        }
+        from = end.max(start + 1);
+    }
+    spans
+}
+
+/// The first web link in a cell, if any.
+pub fn first_link(text: &str) -> Option<&str> {
+    link_spans(text).first().map(|&(a, b)| &text[a..b])
+}
+
 /// An ISO 8601 calendar date, `YYYY-MM-DD`, with a real month and day.
 pub fn looks_date(s: &str) -> bool {
     let b = s.trim().as_bytes();
@@ -318,5 +366,35 @@ mod date_tests {
         assert!(!looks_date("04-12-2026"));
         assert!(!looks_date("2026-12-04T10:00"));
         assert!(!looks_date("abcd-ef-gh"));
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::{first_link, link_spans};
+
+    #[test]
+    fn finds_links_in_text() {
+        assert_eq!(
+            first_link("https://rateyourmusic.com/release/album/x"),
+            Some("https://rateyourmusic.com/release/album/x")
+        );
+        assert_eq!(
+            first_link("see https://x.com/a, it's great."),
+            Some("https://x.com/a")
+        );
+        assert_eq!(first_link("(https://x.com/a)"), Some("https://x.com/a"));
+        assert_eq!(
+            first_link("https://en.wikipedia.org/wiki/Animals_(album)"),
+            Some("https://en.wikipedia.org/wiki/Animals_(album)")
+        );
+        assert_eq!(first_link("http://old.example"), Some("http://old.example"));
+        assert_eq!(first_link("no link here"), None);
+        assert_eq!(first_link("https://"), None);
+        assert_eq!(link_spans("a http://x.y b https://z.w").len(), 2);
+        assert_eq!(
+            first_link("日本 https://例え.jp/パス 終"),
+            Some("https://例え.jp/パス")
+        );
     }
 }
