@@ -172,6 +172,9 @@ pub struct App {
     last_opened: Option<String>,
     /// How far the grid is scrolled down (for tests).
     scroll_top: f32,
+    view_height: f32,
+    /// `zz` / `zt` / `zb`: where to put the cursor row on the next draw.
+    scroll_align: Option<Align>,
 }
 
 impl App {
@@ -233,6 +236,8 @@ impl App {
             dropdown_rect: None,
             last_opened: None,
             scroll_top: 0.0,
+            view_height: 0.0,
+            scroll_align: None,
         }
     }
 
@@ -504,7 +509,8 @@ impl App {
                     return;
                 }
                 // Only motions and search work in visual mode.
-                'h' | 'j' | 'k' | 'l' | 'g' | 'G' | '0' | '^' | '$' | 'n' | 'N' | '/' | '?' => {}
+                'h' | 'j' | 'k' | 'l' | 'g' | 'z' | 'G' | '0' | '^' | '$' | 'n' | 'N' | '/'
+                | '?' => {}
                 _ => return,
             }
         }
@@ -516,6 +522,9 @@ impl App {
                 self.move_sel(target - r, 0, ext);
             }
             (Some('g'), 'x') => self.open_link_in_cell(), // gx: open the link here
+            (Some('z'), 'z') => self.scroll_align = Some(Align::Center),
+            (Some('z'), 't') => self.scroll_align = Some(Align::Min),
+            (Some('z'), 'b') => self.scroll_align = Some(Align::Max),
             (Some('g'), 't') if explicit_count > 0 => self.switch_tab(n - 1), // 3gt: tab 3
             (Some('g'), 't') => self.cycle_tab(true),
             (Some('g'), 'T') => {
@@ -539,7 +548,7 @@ impl App {
             // Any other pending combination is cancelled by this key.
             (Some(_), _) => {}
 
-            (None, 'g' | 'd' | 'y') => {
+            (None, 'g' | 'd' | 'y' | 'z') => {
                 self.vim_pending = Some(ch);
                 self.vim_count = explicit_count; // keep the count for `3dd`
             }
@@ -1809,6 +1818,7 @@ impl App {
             .animated(false)
             .show_viewport(ui, |ui, viewport| {
                 self.scroll_top = viewport.min.y;
+                self.view_height = viewport.height();
                 let (rect, resp) = ui.allocate_exact_size(total, Sense::click_and_drag());
                 let origin = rect.min;
                 let vis = viewport.translate(origin.to_vec2());
@@ -2380,6 +2390,19 @@ impl App {
                     ui.scroll_to_rect(target, None);
                 }
                 self.scroll_to_sel = false;
+
+                // zz / zt / zb: put the cursor row in the middle / top / bottom
+                // of the view (below the pinned header).
+                if let Some(align) = self.scroll_align.take() {
+                    let cr = cell_rect(self.sel.0.max(1), self.sel.1);
+                    let data_top = vis.top() + HEADER_H;
+                    let dy = match align {
+                        Align::Center => (data_top + vis.bottom()) / 2.0 - cr.center().y,
+                        Align::Min => data_top - cr.top(),
+                        Align::Max => vis.bottom() - cr.bottom(),
+                    };
+                    ui.scroll_with_delta(vec2(0.0, dy));
+                }
             });
 
         if let Some((c, dx)) = resize_drag {

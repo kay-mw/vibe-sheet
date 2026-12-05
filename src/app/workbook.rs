@@ -904,3 +904,70 @@ mod scroll_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod zz_tests {
+    use super::super::vim_tests_support::{keys, tmp_dir};
+    use super::super::{HEADER_H, ROW_H};
+    use super::*;
+
+    fn draw(app: &mut App, ctx: &egui::Context) {
+        let mut f = eframe::Frame::_new_kittest();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut f));
+            out.textures_delta.clear();
+        }
+    }
+
+    /// Top of the cursor's row, measured from the top of the visible grid.
+    fn cursor_y(app: &App) -> f32 {
+        HEADER_H + (app.sel.0 as f32 - 1.0) * ROW_H - app.scroll_top
+    }
+
+    #[test]
+    fn zz_zt_zb_place_the_cursor_row() {
+        let dir = tmp_dir("zz");
+        let body: String = (1..=300).map(|i| format!("{i}\n")).collect();
+        std::fs::write(dir.join("a.csv"), format!("N\n{body}")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::blank();
+        app.open_args(vec![dir.clone()]);
+        draw(&mut app, &ctx);
+        keys(&mut app, "150G");
+        draw(&mut app, &ctx);
+
+        keys(&mut app, "zz");
+        draw(&mut app, &ctx);
+        let middle = (HEADER_H + app.view_height) / 2.0;
+        assert!(
+            (cursor_y(&app) + ROW_H / 2.0 - middle).abs() < 1.0,
+            "zz: {}",
+            cursor_y(&app)
+        );
+
+        keys(&mut app, "zt");
+        draw(&mut app, &ctx);
+        assert!(
+            (cursor_y(&app) - HEADER_H).abs() < 1.0,
+            "zt: {}",
+            cursor_y(&app)
+        );
+
+        keys(&mut app, "zb");
+        draw(&mut app, &ctx);
+        assert!(
+            (cursor_y(&app) + ROW_H - app.view_height).abs() < 1.0,
+            "zb: {}",
+            cursor_y(&app)
+        );
+        assert_eq!(app.sel.0, 150); // the cursor itself never moved
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
