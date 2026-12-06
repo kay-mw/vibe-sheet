@@ -1092,8 +1092,11 @@ impl App {
     }
 
     fn sort(&mut self, c: usize, ascending: bool) {
+        let order = self
+            .column_rule(c)
+            .and_then(|r| r.one_of().map(<[String]>::to_vec));
         self.checkpoint();
-        self.sheet.sort_by_col(c, ascending);
+        self.sheet.sort_by_col(c, ascending, order.as_deref());
     }
 
     /// Paste clipboard text. Tab/newline separated text (e.g. copied from
@@ -2794,6 +2797,32 @@ mod rule_tests {
         a.open_args(vec![dir.clone()]);
         assert!(a.rules.refresh(&dir).is_none());
         (a, dir)
+    }
+
+    #[test]
+    fn sort_follows_the_one_of_list() {
+        let dir = tmp_dir("rule-sort");
+        std::fs::write(
+            dir.join("albums.csv"),
+            "Album,Hype\nA,High\nB,Low\nC,Medium\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(rules::FILE_NAME),
+            "[albums.Hype]\nvalidate = { one_of = [\"Low\", \"Medium\", \"High\"] }\n",
+        )
+        .unwrap();
+        let mut a = App::blank();
+        a.open_args(vec![dir.clone()]);
+        assert!(a.rules.refresh(&dir).is_none());
+        let hype = |a: &App| -> Vec<String> {
+            (1..a.sheet.rows()).map(|r| a.sheet.get(r, 1).to_owned()).collect()
+        };
+        keys(&mut a, "l s");
+        assert_eq!(hype(&a), ["Low", "Medium", "High"]);
+        keys(&mut a, " S");
+        assert_eq!(hype(&a), ["High", "Medium", "Low"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -154,7 +154,11 @@ impl Sheet {
 
     /// Sort data rows (not the header) by a column. Numbers sort numerically,
     /// text case-insensitively, and empty cells always go last.
-    pub fn sort_by_col(&mut self, c: usize, ascending: bool) {
+    ///
+    /// With `order` (a column's `one_of` list), listed values sort in the
+    /// list's order (e.g. Low, Medium, High) ahead of anything unlisted.
+    pub fn sort_by_col(&mut self, c: usize, ascending: bool, order: Option<&[String]>) {
+        let rank = |v: &str| order?.iter().position(|o| o.eq_ignore_ascii_case(v));
         self.cells[1..].sort_by(|a, b| {
             let (a, b) = (a[c].trim(), b[c].trim());
             match (a.is_empty(), b.is_empty()) {
@@ -163,11 +167,16 @@ impl Sheet {
                 (false, true) => return Ordering::Less,
                 _ => {}
             }
-            let ord = match (a.parse::<f64>(), b.parse::<f64>()) {
-                (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-                (Ok(_), Err(_)) => Ordering::Less,
-                (Err(_), Ok(_)) => Ordering::Greater,
-                _ => a.to_lowercase().cmp(&b.to_lowercase()),
+            let ord = match (rank(a), rank(b)) {
+                (Some(x), Some(y)) => x.cmp(&y),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => match (a.parse::<f64>(), b.parse::<f64>()) {
+                    (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    _ => a.to_lowercase().cmp(&b.to_lowercase()),
+                },
             };
             if ascending { ord } else { ord.reverse() }
         });
@@ -322,12 +331,30 @@ mod tests {
             vec!["9".into()],
             vec!["abc".into()],
         ]);
-        s.sort_by_col(0, true);
+        s.sort_by_col(0, true, None);
         let col: Vec<_> = (1..s.rows()).map(|r| s.get(r, 0).to_owned()).collect();
         assert_eq!(col, ["9", "10", "abc", ""]);
-        s.sort_by_col(0, false);
+        s.sort_by_col(0, false, None);
         let col: Vec<_> = (1..s.rows()).map(|r| s.get(r, 0).to_owned()).collect();
         assert_eq!(col, ["abc", "10", "9", ""]);
+    }
+
+    #[test]
+    fn sort_follows_one_of_order() {
+        let mut s = Sheet::new_blank();
+        s.restore(
+            ["h", "High", "", "low", "other", "Medium", "Low"]
+                .iter()
+                .map(|v| vec![(*v).to_owned()])
+                .collect(),
+        );
+        let order: Vec<String> = ["Low", "Medium", "High"].map(String::from).into();
+        s.sort_by_col(0, true, Some(&order));
+        let col: Vec<_> = (1..s.rows()).map(|r| s.get(r, 0).to_owned()).collect();
+        assert_eq!(col, ["low", "Low", "Medium", "High", "other", ""]);
+        s.sort_by_col(0, false, Some(&order));
+        let col: Vec<_> = (1..s.rows()).map(|r| s.get(r, 0).to_owned()).collect();
+        assert_eq!(col, ["other", "High", "Medium", "low", "Low", ""]);
     }
 }
 
