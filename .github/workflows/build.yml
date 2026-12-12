@@ -1,0 +1,35 @@
+# Build the flake on every push and upload the result to Cachix, so machines
+# that list the cache as a substituter download vibe-sheet instead of building it.
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      # Secrets can't be used in `if:` directly, so expose the token as an env var.
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Installs Nix (with flakes enabled) on the runner.
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Adds the cache as a substituter for this job and, after the job finishes,
+      # pushes every new store path it built. Skipped until the token secret exists,
+      # so the build still runs as plain CI before Cachix is set up.
+      - uses: cachix/cachix-action@v18
+        if: env.CACHIX_AUTH_TOKEN != ''
+        with:
+          name: kay-mw
+          authToken: ${{ env.CACHIX_AUTH_TOKEN }}
+
+      # Builds the package (this also runs the test suite).
+      - run: nix build .#default -L
