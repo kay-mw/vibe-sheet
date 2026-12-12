@@ -15,17 +15,17 @@ jobs:
       # Secrets can't be used in `if:` directly, so expose the token as an env var.
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
 
       # Installs Nix (with flakes enabled) on the runner.
-      - uses: cachix/install-nix-action@v32
+      - uses: cachix/install-nix-action@v32.1.0
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
 
       # Adds the cache as a substituter for this job and, after the job finishes,
       # pushes every new store path it built. Skipped until the token secret exists,
       # so the build still runs as plain CI before Cachix is set up.
-      - uses: cachix/cachix-action@v18
+      - uses: cachix/cachix-action@v18.0.0
         if: env.CACHIX_AUTH_TOKEN != ''
         with:
           name: kay-mw
