@@ -30,7 +30,29 @@
         version = "0.1.0";
         src = ./.;
         cargoLock.lockFile = ./Cargo.lock;
-        nativeBuildInputs = [ pkgs.makeWrapper ];
+        nativeBuildInputs = [
+          pkgs.makeWrapper
+          pkgs.copyDesktopItems
+        ];
+        # share/applications/vibe-sheet.desktop, so app launchers (rofi, etc.) list it.
+        desktopItems = [
+          (pkgs.makeDesktopItem {
+            name = "vibe-sheet";
+            desktopName = "vibe-sheet";
+            genericName = "Spreadsheet";
+            comment = "A small, fast CSV editor";
+            exec = "vibe-sheet %F";
+            icon = "x-office-spreadsheet";
+            categories = [
+              "Office"
+              "Spreadsheet"
+            ];
+            mimeTypes = [
+              "text/csv"
+              "text/tab-separated-values"
+            ];
+          })
+        ];
         postInstall = ''
           wrapProgram $out/bin/vibe-sheet --prefix LD_LIBRARY_PATH : ${libPath}
         '';
