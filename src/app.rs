@@ -39,6 +39,7 @@ pub enum Align {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Dialog {
     Open,
+    OpenFolder,
     SaveAs,
 }
 
@@ -274,6 +275,12 @@ impl App {
     pub fn open_dialog(&mut self) {
         self.commit_edit();
         self.dialog = Some(Dialog::Open);
+    }
+
+    /// Ctrl+Shift+O: open a folder, one tab per CSV in it.
+    pub fn open_folder_dialog(&mut self) {
+        self.commit_edit();
+        self.dialog = Some(Dialog::OpenFolder);
     }
 
     pub fn file_name(&self) -> String {
@@ -1379,6 +1386,10 @@ impl App {
             self.save(false);
             return;
         }
+        if k.is_ctrl('o', true) {
+            self.open_folder_dialog();
+            return;
+        }
         if k.is_ctrl('o', false) {
             self.open_dialog();
             return;
@@ -2283,6 +2294,19 @@ mod key_tests {
         typed(&mut a, "gg/zzz");
         press(&mut a, KeyPress::new(Key::Escape));
         assert_eq!(a.sel, (0, 0)); // Esc goes back
+    }
+
+    #[test]
+    fn ctrl_o_opens_files_and_with_shift_a_folder() {
+        let mut a = app();
+        press(&mut a, KeyPress::ctrl(Key::Char('o')));
+        assert_eq!(a.dialog.take(), Some(Dialog::Open));
+        let folder = KeyPress {
+            shift: true,
+            ..KeyPress::ctrl(Key::Char('o'))
+        };
+        press(&mut a, folder);
+        assert_eq!(a.dialog.take(), Some(Dialog::OpenFolder));
     }
 
     #[test]

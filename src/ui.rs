@@ -165,6 +165,13 @@ impl SheetView {
                 }
                 None => false,
             },
+            Dialog::OpenFolder => match rfd::FileDialog::new().pick_folder() {
+                Some(dir) => {
+                    self.st.open_path(dir);
+                    true
+                }
+                None => false,
+            },
             Dialog::SaveAs => {
                 let mut dialog = rfd::FileDialog::new()
                     .add_filter("CSV", &["csv", "tsv"])
@@ -590,6 +597,14 @@ impl SheetView {
             }
             if bar_button(ui, "Open…", "Ctrl+O (adds a tab)", true) {
                 st.open_dialog();
+            }
+            if bar_button(
+                ui,
+                "Open folder…",
+                "Ctrl+Shift+O (a tab for each CSV in it)",
+                true,
+            ) {
+                st.open_folder_dialog();
             }
             if bar_button(ui, "Save", "Ctrl+S  (Ctrl+Shift+S: save as)", true) {
                 st.commit_edit();
