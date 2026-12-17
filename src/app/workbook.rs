@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::{App, Cell, Op, Pending, Visual};
 use crate::keys::Field;
+use crate::session::Session;
 use crate::sheet::Sheet;
 
 /// How long editing must be quiet before autosave writes the files.
@@ -228,6 +229,31 @@ impl App {
         self.switch_tab(0);
     }
 
+    /// What's open, to remember for next time.
+    pub fn session(&self) -> Session {
+        Session {
+            folder: self.folder.clone(),
+            active: self.path.clone(),
+            tabs: (0..self.tabs.len())
+                .filter_map(|i| self.tab_path(i).map(Path::to_path_buf))
+                .collect(),
+        }
+    }
+
+    /// Reopen a remembered session. Files that have gone are skipped.
+    pub fn restore_session(&mut self, s: Session) {
+        if let Some(dir) = s.folder.filter(|d| d.is_dir()) {
+            self.open_path(dir);
+        }
+        for p in s.tabs.into_iter().filter(|p| p.is_file()) {
+            self.open_path(p);
+        }
+        match s.active.and_then(|p| self.find_tab(&p)) {
+            Some(i) => self.switch_tab(i),
+            None => self.switch_tab(0),
+        }
+    }
+
     /// Ctrl+N: a new untitled tab (Save asks where it goes).
     pub fn new_untitled_tab(&mut self) {
         self.commit_edit();
@@ -428,6 +454,35 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, body).unwrap();
         p
+    }
+
+    #[test]
+    fn session_reopens_tabs_and_the_active_one() {
+        let dir = tmp_dir("session");
+        let a = write(&dir, "a.csv", "A\n1\n");
+        let b = write(&dir, "b.csv", "B\n2\n");
+        let elsewhere = tmp_dir("session-other");
+        let c = write(&elsewhere, "c.csv", "C\n3\n");
+        let mut app = App::blank();
+        app.open_args(vec![dir.clone(), c.clone()]);
+        app.new_untitled_tab(); // not remembered
+        app.switch_tab(1);
+        let s = app.session();
+        assert_eq!(s.folder.as_deref(), Some(dir.as_path()));
+        assert_eq!(s.tabs, vec![a.clone(), b.clone(), c.clone()]);
+        assert_eq!(s.active.as_deref(), Some(b.as_path()));
+
+        // A new CSV in the folder shows up; a deleted file is skipped.
+        let d = write(&dir, "d.csv", "D\n4\n");
+        std::fs::remove_file(&c).unwrap();
+        let mut app = App::blank();
+        app.restore_session(s);
+        assert_eq!(app.tab_count(), 3);
+        assert_eq!(app.path.as_deref(), Some(b.as_path()));
+        assert_eq!(app.sheet.get(1, 0), "2");
+        assert_eq!(app.tab_path(2), Some(d.as_path()));
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(elsewhere).unwrap();
     }
 
     #[test]

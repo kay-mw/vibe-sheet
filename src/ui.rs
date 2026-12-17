@@ -20,6 +20,7 @@ use crate::app::{
 };
 use crate::fonts;
 use crate::keys::{Field, Key, KeyPress};
+use crate::session::{self, Session};
 use crate::sheet::{col_name, first_link, link_spans, looks_date, looks_numeric};
 use crate::theme::{self as t, Colour, c};
 
@@ -70,11 +71,24 @@ pub struct SheetView {
     /// The text cursor of whatever has the keyboard (for input methods).
     caret: Option<Rect>,
     last_title: String,
+    /// Where to remember what's open (none in tests).
+    session_file: Option<PathBuf>,
+    /// The session as last written.
+    saved_session: Session,
 }
 
 impl SheetView {
     pub fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>) -> Self {
-        Self::with_state(&cc.egui_ctx, State::new(paths))
+        let file = session::default_file();
+        let remembered = paths.is_empty();
+        let mut st = State::new(paths);
+        // Started with no files (e.g. from a launcher): reopen last time's.
+        if remembered && let Some(s) = file.as_deref().and_then(Session::load) {
+            st.restore_session(s);
+        }
+        let mut view = Self::with_state(&cc.egui_ctx, st);
+        view.session_file = file;
+        view
     }
 
     fn with_state(ctx: &egui::Context, st: State) -> Self {
@@ -98,6 +112,8 @@ impl SheetView {
             dropdown: None,
             caret: None,
             last_title: String::new(),
+            session_file: None,
+            saved_session: Session::default(),
         }
     }
 
@@ -114,6 +130,23 @@ impl SheetView {
         if self.st.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    /// Write down what's open whenever it changes. A window with nothing
+    /// but untitled sheets leaves the last session alone.
+    fn remember_session(&mut self) {
+        let Some(file) = &self.session_file else {
+            return;
+        };
+        let s = self.st.session();
+        if s == self.saved_session || s.is_empty() {
+            return;
+        }
+        if let Err(e) = s.save(file) {
+            self.st
+                .flash(format!("Couldn't remember open sheets: {e}"), false);
+        }
+        self.saved_session = s;
     }
 
     fn show_dialog(&mut self, dialog: Dialog) {
@@ -1052,6 +1085,7 @@ impl SheetView {
         }
 
         self.after(&ctx);
+        self.remember_session();
 
         // Keep animating while highlight-on-yank fades; otherwise wake up
         // now and then for autosave, rules reloads and expiring messages.

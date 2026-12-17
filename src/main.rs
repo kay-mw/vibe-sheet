@@ -4,6 +4,7 @@ mod app;
 mod fonts;
 mod keys;
 mod rules;
+mod session;
 mod sheet;
 mod theme;
 mod ui;
