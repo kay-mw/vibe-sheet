@@ -25,11 +25,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use eframe::egui::Color32;
 use serde::Deserialize;
 
 use crate::sheet::{looks_date, looks_numeric};
-use crate::theme as t;
+use crate::theme::{self as t, Colour};
 
 pub const FILE_NAME: &str = "vibe-sheet.toml";
 
@@ -76,13 +75,13 @@ struct Validate {
 }
 
 /// Parse colour names / hex. Unknown names fall back to gray.
-fn colour(name: &str) -> Color32 {
+fn colour(name: &str) -> Colour {
     let n = name.trim().to_lowercase();
     if let Some(hex) = n.strip_prefix('#')
         && hex.len() == 6
         && let Ok(v) = u32::from_str_radix(hex, 16)
     {
-        return Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
+        return Colour::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
     }
     match n.as_str() {
         "red" => t::RED,
@@ -97,13 +96,13 @@ fn colour(name: &str) -> Color32 {
     }
 }
 
-fn lerp(a: Color32, b: Color32, f: f32) -> Color32 {
+fn lerp(a: Colour, b: Colour, f: f32) -> Colour {
     let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f).round() as u8;
-    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+    Colour::rgb(m(a.r, b.r), m(a.g, b.g), m(a.b, b.b))
 }
 
 /// Red → yellow → green for `f` in 0..=1.
-fn scale_colour(f: f32) -> Color32 {
+fn scale_colour(f: f32) -> Colour {
     let f = f.clamp(0.0, 1.0);
     if f < 0.5 {
         lerp(t::RED, t::YELLOW, f * 2.0)
@@ -131,7 +130,7 @@ impl ColumnRule {
 
     /// Background colour for a cell value. `data_range` is the column's
     /// min/max, used by `colour = "scale"` when there's no validation range.
-    pub fn fill(&self, value: &str, data_range: Option<(f64, f64)>) -> Option<Color32> {
+    pub fn fill(&self, value: &str, data_range: Option<(f64, f64)>) -> Option<Colour> {
         let spec = self.colour.as_ref()?;
         let scale = |lo: f64, hi: f64| {
             let v = number(value)?;
@@ -439,7 +438,7 @@ mod tests {
 
         let words = rule(r##"colour = { equals = { hype = "red", calm = "#000000" } }"##);
         assert_eq!(words.fill("Hype", None), Some(t::RED));
-        assert_eq!(words.fill("calm", None), Some(Color32::BLACK));
+        assert_eq!(words.fill("calm", None), Some(Colour::rgb(0, 0, 0)));
     }
 
     #[test]

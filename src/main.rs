@@ -2,9 +2,11 @@
 
 mod app;
 mod fonts;
+mod keys;
 mod rules;
 mod sheet;
 mod theme;
+mod ui;
 
 use std::path::PathBuf;
 
@@ -25,6 +27,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "vibe-sheet",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc, paths)))),
+        Box::new(|cc| Ok(Box::new(ui::SheetView::new(cc, paths)))),
     )
 }
