@@ -95,15 +95,22 @@ impl KeyPress {
 pub struct Field {
     pub text: String,
     pub cursor: usize,
+    /// Ctrl+A: the whole text is selected (typing replaces it).
+    pub all_selected: bool,
 }
 
 impl Field {
     pub fn new(text: String) -> Self {
         let cursor = text.len();
-        Self { text, cursor }
+        Self {
+            text,
+            cursor,
+            all_selected: false,
+        }
     }
 
     fn clamp(&mut self) {
+        self.all_selected &= !self.text.is_empty();
         self.cursor = self.cursor.min(self.text.len());
         while !self.text.is_char_boundary(self.cursor) {
             self.cursor -= 1;
@@ -137,15 +144,48 @@ impl Field {
 
     pub fn insert(&mut self, s: &str) {
         self.clamp();
+        if self.all_selected {
+            self.clear();
+        }
         // Cells are one line: newlines from a paste become spaces.
         let s = s.replace(['\n', '\r'], " ");
         self.text.insert_str(self.cursor, &s);
         self.cursor += s.len();
     }
 
+    /// Empty the field.
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.all_selected = false;
+    }
+
+    /// The selected text, if any (for copy and cut).
+    pub fn selection(&self) -> Option<&str> {
+        self.all_selected.then_some(self.text.as_str())
+    }
+
     /// Apply an editing key. Returns whether the key was used.
     pub fn key(&mut self, k: &KeyPress) -> bool {
         self.clamp();
+        if std::mem::take(&mut self.all_selected) {
+            // With everything selected, moving drops the selection, deleting
+            // clears it, and typing replaces it.
+            match k.key {
+                Key::Left | Key::Home => self.cursor = 0,
+                Key::Right | Key::End => self.cursor = self.text.len(),
+                Key::Backspace | Key::Delete => self.clear(),
+                Key::Char('w' | 'u') if k.ctrl => self.clear(),
+                _ => match k.typed_text() {
+                    Some(t) => {
+                        self.clear();
+                        self.insert(t);
+                    }
+                    None => return self.key(k),
+                },
+            }
+            return true;
+        }
         let word = k.ctrl || k.alt;
         match k.key {
             Key::Left if word => self.cursor = self.word_start(),
@@ -153,7 +193,10 @@ impl Field {
             Key::Right => self.cursor = self.next(),
             Key::Home => self.cursor = 0,
             Key::End => self.cursor = self.text.len(),
-            Key::Char('a') if k.ctrl => self.cursor = 0, // like a shell
+            Key::Char('a') if k.ctrl => {
+                self.cursor = self.text.len();
+                self.all_selected = !self.text.is_empty();
+            }
             Key::Char('e') if k.ctrl => self.cursor = self.text.len(),
             Key::Backspace if word => {
                 let start = self.word_start();
@@ -213,6 +256,33 @@ mod tests {
         assert_eq!(f.text, "hllo ");
         f.insert("a\nb");
         assert_eq!(f.text, "hllo a b");
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_for_replacing_or_deleting() {
+        let mut f = Field::new("Kid A".into());
+        f.key(&KeyPress::ctrl(Key::Char('a')));
+        assert_eq!(f.selection(), Some("Kid A"));
+        typed(&mut f, "Amnesiac");
+        assert_eq!(f.text, "Amnesiac");
+        assert_eq!(f.selection(), None);
+
+        f.key(&KeyPress::ctrl(Key::Char('a')));
+        f.key(&KeyPress::new(Key::Backspace));
+        assert_eq!(f.text, "");
+
+        // Moving drops the selection; Home still goes to the start.
+        let mut f = Field::new("OK Computer".into());
+        f.key(&KeyPress::ctrl(Key::Char('a')));
+        f.key(&KeyPress::new(Key::Home));
+        assert_eq!((f.cursor, f.selection()), (0, None));
+        typed(&mut f, "x");
+        assert_eq!(f.text, "xOK Computer");
+
+        // A paste replaces it too.
+        f.key(&KeyPress::ctrl(Key::Char('a')));
+        f.insert("Untrue");
+        assert_eq!(f.text, "Untrue");
     }
 
     #[test]

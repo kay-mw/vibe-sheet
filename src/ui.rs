@@ -1240,6 +1240,10 @@ fn field_ui(ui: &mut egui::Ui, field: &Field, font: FontId, min_w: f32) -> Rect 
     let x = rect.min.x + g1.size().x;
     let caret = Rect::from_min_size(pos2(x, rect.min.y + 1.0), vec2(2.0, h - 2.0));
     let painter = ui.painter();
+    if field.all_selected {
+        let sel = Rect::from_min_size(rect.min, vec2(x - rect.min.x, h));
+        painter.rect_filled(sel, 2.0, c(t::WAVE_BLUE));
+    }
     painter.galley(rect.min, g1, colour);
     painter.rect_filled(caret, 0.0, c(t::ACCENT));
     painter.galley(pos2(x + 2.0, rect.min.y), g2, colour);
@@ -1543,6 +1547,12 @@ impl GridPainter<'_> {
             let shift = (cursor_x - inner_w + 4.0).max(0.0);
             let clip = rect(x + PAD_X - 2.0, y, inner_w + 4.0, h);
             let galley = self.layout(text, sans.clone(), t::TEXT);
+            if ed.field.all_selected {
+                let sel = rect(x + PAD_X - shift, y + 5.0, galley.size().x, h - 10.0);
+                self.p
+                    .with_clip_rect(clip.intersect(self.p.clip_rect()))
+                    .rect_filled(sel, 2.0, c(t::WAVE_BLUE));
+            }
             self.text(galley, x + PAD_X - shift, y, h, clip);
             let caret = rect(x + PAD_X + cursor_x - shift, y + 6.0, 2.0, h - 12.0);
             self.fill(caret, t::ACCENT);

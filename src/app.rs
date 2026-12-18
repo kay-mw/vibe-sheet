@@ -1450,6 +1450,17 @@ impl App {
                     self.move_sel(0, 1, false);
                 }
             }
+            // Copy / cut the selected text (Ctrl+A first).
+            Key::Char(ch @ ('c' | 'x')) if k.ctrl && !k.alt => {
+                if let Some(ed) = &mut self.editing
+                    && let Some(text) = ed.field.selection()
+                {
+                    self.clipboard_out = Some(text.to_owned());
+                    if ch == 'x' {
+                        ed.field.clear();
+                    }
+                }
+            }
             _ => {
                 if let Some(ed) = &mut self.editing {
                     ed.field.key(k);
@@ -2307,6 +2318,25 @@ mod key_tests {
         };
         press(&mut a, folder);
         assert_eq!(a.dialog.take(), Some(Dialog::OpenFolder));
+    }
+
+    #[test]
+    fn ctrl_a_in_the_editor_selects_for_copy_replace_and_cut() {
+        let mut a = app();
+        typed(&mut a, "i");
+        press(&mut a, KeyPress::ctrl(Key::Char('a')));
+        press(&mut a, KeyPress::ctrl(Key::Char('c')));
+        assert_eq!(a.clipboard_out.take().as_deref(), Some("Kid A"));
+        typed(&mut a, "Amnesiac");
+        assert_eq!(a.editing.as_ref().unwrap().field.text, "Amnesiac");
+        // Nothing selected: Ctrl+C copies nothing.
+        press(&mut a, KeyPress::ctrl(Key::Char('c')));
+        assert!(a.clipboard_out.is_none());
+        press(&mut a, KeyPress::ctrl(Key::Char('a')));
+        press(&mut a, KeyPress::ctrl(Key::Char('x')));
+        assert_eq!(a.clipboard_out.take().as_deref(), Some("Amnesiac"));
+        assert_eq!(a.editing.as_ref().unwrap().field.text, "");
+        assert!(a.editing.is_some()); // still editing
     }
 
     #[test]
